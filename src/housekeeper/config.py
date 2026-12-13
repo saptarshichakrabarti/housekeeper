@@ -57,6 +57,41 @@ DEFAULTS: dict[str, Any] = {
         # snapshot-style backup drive this is the difference between reading the data once and once
         # per retained snapshot; off, every path is hashed independently.
         "hardlink_identity_reuse": True,
+        # Standalone exact search only (`find-duplicates`, never `--verify`). Off until parity and
+        # physical-device benchmarks pass. A small sample can only prove two same-size files differ:
+        # a file skips its full read only when every independent physical file of its size has a
+        # sample and none matches. See analysers/sample_elimination.py.
+        "sample_elimination": {
+            "enabled": False,
+            "minimum_file_bytes": 16777216,  # smaller files are cheaper to hash than to sample
+            "prefix_bytes": 65536,
+            "sample_tail": False,  # also sample the last bytes; ignored on rotational media
+            "pilot_files": 32,
+            "pilot_minimum_elimination": 0.10,  # below this the cohort is hashed in full
+            "maximum_cohort_files": 200000,
+            # Solid-state classes for which an eligible cohort may auto-enable sampling even while the
+            # explicit `enabled` switch above stays off. Only "ssd" and "nvme" are supported — rotational
+            # and network storage never auto-enable, as a sample there is seeks, not savings. Empty (the
+            # default) leaves auto-enable off; unsupported class names are ignored where it is read (see
+            # analysers/sample_elimination.py).
+            "auto_enable_storage_classes": [],
+        },
+        # Cross-stage per-device I/O admission (see core/io_scheduler.py). Every key is optional and
+        # reproduces today's behaviour when absent; the block is spelled out here so the keys are known
+        # and validated rather than merged silently.
+        "io_scheduler": {
+            # "auto" (default) / true apply the per-device reader bound and byte budget; false makes
+            # every reservation a pass-through. A string is parsed by io_scheduler._is_enabled, where
+            # "false"/"off"/"no"/"0" correctly mean off — so, unlike the bare incremental booleans, a
+            # string here is a safe, documented spelling.
+            "enabled": "auto",
+            # Per-device in-flight byte budget. 512 MiB keeps a single device from queueing unbounded
+            # read buffers across stages; 0 means unbounded.
+            "max_inflight_bytes": 536870912,
+            # Override the per-device reader count for solid-state classes; 0 (default) uses the storage
+            # profile's full_hash_workers. Rotational and network devices are always one reader.
+            "max_readers": 0,
+        },
     },
     "archives": {
         # Nested archives are inventoried, never expanded (decompression-bomb safety), so there is
@@ -80,6 +115,10 @@ DEFAULTS: dict[str, Any] = {
         "minimum_files": 5,
         "minimum_bytes": 1048576,
         "containment_threshold": 0.90,
+        # Per-file column spill threshold for the directory rollup. None (the default, "missing") leaves
+        # the automatic bound in effect so ordinary runs stay in memory; 0 explicitly disables spilling;
+        # a positive integer is the file-count cutoff (see analysers/rollup_cache.py).
+        "rollup_spill_threshold": None,
     },
     "reporting": {
         "large_file_threshold_bytes": 1073741824,
@@ -105,6 +144,32 @@ DEFAULTS: dict[str, Any] = {
         # Reuse of whole pipeline stages whose inputs (snapshot content, configuration, code) are
         # unchanged since a completed run. `quickstart --full` overrides it for one run.
         "reuse_unchanged_stages": True,
+        # Opt-in change-proportional shadow inventory (PR 6). When true, a *completed* scan is
+        # additionally folded into a per-workspace DeltaStore sidecar (see delta/live.py): one record
+        # per change instead of a full copy of every entry per run. Default false, and a complete,
+        # data-preserving opt-out — the legacy full-copy inventory is always written and stays
+        # authoritative, every reader falls back to it, and turning this off simply stops consulting
+        # the sidecar. A fold is wrapped so no shadow error can touch the scan or the legacy inventory.
+        "delta_enabled": False,
+        # Opt-in native directory enumeration: route the walk through
+        # ``housekeeper.core.native_walk.native_names`` (supplied out of tree) instead of ``scandir``,
+        # falling back to ``scandir`` when the native core is unavailable. Off by default; the native
+        # core must be a genuine boolean choice, so a string here is rejected rather than treated as
+        # truthy (see validate_config). See scanner.py.
+        "native_walk": False,
+        # Opt-in journal-assisted narrowing: when a change journal can enumerate the paths touched
+        # since the last completed scan, a non-resuming rescan visits only those paths instead of
+        # re-walking the whole tree. Off by default and strictly a bool. See scanner.py.
+        "journal_enabled": False,
+        # Opt-in elimination of the per-run inventory rewrite on a rescan that changed nothing. When a
+        # completed, fully healthy baseline exists and the tree is proven metadata-identical to it
+        # (either by a trusted change journal reporting zero affected directories, or by a bounded
+        # streaming re-``stat`` of every entry), the rescan reuses that run's snapshot verbatim —
+        # generating no new scan run and writing no ``filesystem_entries`` rows — instead of copying
+        # the whole inventory forward only to classify it UNCHANGED. Off by default; any uncertainty
+        # falls back to a normal scan, so it never changes what a rescan concludes, only what an
+        # unchanged one costs. Strictly a bool. See delta/unchanged.py.
+        "reuse_unchanged_inventory": False,
     },
     # A shell command a *scheduled* run pipes the "what changed" digest into (notify-send, mail, a
     # curl to a webhook). Empty means no notification. Housekeeper never talks to the network itself
@@ -335,8 +400,88 @@ def validate_config(config: dict) -> None:
         or config["graph"]["default_max_edges"] > config["graph"]["hard_max_edges"]
     ):
         raise ValueError("graph defaults exceed hard limits")
+    sampling = config["hashing"]["sample_elimination"]
+    for name in ("minimum_file_bytes", "prefix_bytes", "pilot_files", "maximum_cohort_files"):
+        if not isinstance(sampling[name], int) or isinstance(sampling[name], bool) or sampling[name] < 1:
+            raise ValueError(f"hashing.sample_elimination.{name} must be a positive integer")
+    if not 0 <= float(sampling["pilot_minimum_elimination"]) <= 1:
+        raise ValueError("hashing.sample_elimination.pilot_minimum_elimination must be between 0 and 1")
     if config["dashboard"]["page_size"] > config["dashboard"]["maximum_page_size"]:
         raise ValueError("dashboard page size exceeds maximum")
+    _validate_acceleration(config)
+
+
+#: ``io_scheduler.enabled`` spellings. A string is accepted only if it is one of these, so a typo
+#: cannot silently flip to the on-branch. Mirrors io_scheduler._is_enabled's vocabulary.
+_IO_SCHEDULER_ENABLED_STRINGS = frozenset(
+    {"auto", "on", "off", "true", "false", "yes", "no", "0", "1", "enabled", "disabled"}
+)
+#: The storage classes sample-elimination auto-enable actually supports. Mirrors
+#: analysers/sample_elimination._AUTO_ENABLE_SUPPORTED.
+_AUTO_ENABLE_SUPPORTED_CLASSES = frozenset({"ssd", "nvme"})
+
+
+def _require_strict_bool(value: Any, name: str) -> None:
+    """Reject anything but a real ``bool`` for a toggle read with raw truthiness.
+
+    ``incremental.native_walk`` / ``journal_enabled`` / ``delta_enabled`` are consulted with a plain
+    ``if section.get(key)``. A YAML string such as ``"false"`` is a non-empty string and therefore
+    truthy, so it would silently *enable* the feature the operator meant to turn off. These keys
+    must be genuine booleans.
+    """
+    if not isinstance(value, bool):
+        raise ValueError(  # noqa: TRY004 — config contract raises ValueError for bad types
+            f"{name} must be a boolean (true/false), not {value!r} — a quoted string like "
+            '"false" is truthy and would enable the feature'
+        )
+
+
+def _validate_acceleration(config: dict) -> None:
+    """Validate the data-plane / incremental acceleration toggles added as first-class settings."""
+    incremental = config["incremental"]
+    for key in ("native_walk", "journal_enabled", "delta_enabled", "reuse_unchanged_inventory"):
+        _require_strict_bool(incremental[key], f"incremental.{key}")
+
+    io_cfg = config["hashing"]["io_scheduler"]
+    if not isinstance(io_cfg, dict):
+        raise ValueError("hashing.io_scheduler must be a mapping")  # noqa: TRY004 — config contract raises ValueError for bad types
+    enabled = io_cfg["enabled"]
+    if not isinstance(enabled, bool):
+        if not isinstance(enabled, str):
+            raise ValueError("hashing.io_scheduler.enabled must be a boolean or a known string")  # noqa: TRY004 — config contract raises ValueError for bad types
+        if enabled.strip().lower() not in _IO_SCHEDULER_ENABLED_STRINGS:
+            raise ValueError(
+                "hashing.io_scheduler.enabled must be a boolean or one of "
+                f"{sorted(_IO_SCHEDULER_ENABLED_STRINGS)}"
+            )
+    for key in ("max_inflight_bytes", "max_readers"):
+        value = io_cfg[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"hashing.io_scheduler.{key} must be a non-negative integer")
+
+    classes = config["hashing"]["sample_elimination"]["auto_enable_storage_classes"]
+    if not isinstance(classes, (list, tuple)):
+        raise ValueError(  # noqa: TRY004 — config contract raises ValueError for bad types
+            "hashing.sample_elimination.auto_enable_storage_classes must be a list of "
+            "storage classes"
+        )
+    for name in classes:
+        if not isinstance(name, str) or name.strip().lower() not in _AUTO_ENABLE_SUPPORTED_CLASSES:
+            raise ValueError(
+                f"unsupported auto-enable storage class: {name!r} "
+                f"(supported: {sorted(_AUTO_ENABLE_SUPPORTED_CLASSES)})"
+            )
+
+    spill = config["directory_overlap"]["rollup_spill_threshold"]
+    if (
+        spill is not None
+        and spill != ""
+        and (not isinstance(spill, int) or isinstance(spill, bool) or spill < 0)
+    ):
+        raise ValueError(
+            'directory_overlap.rollup_spill_threshold must be null/"" (auto) or a '
+            "non-negative integer"
+        )
 
 
 def resolve_workspace_paths(config: AppConfig) -> AppConfig:

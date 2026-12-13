@@ -9,16 +9,33 @@ from __future__ import annotations
 
 import gzip
 import json
+from contextlib import closing
 from pathlib import Path
 
 from ..relationships import invalidate_content_relationships, upsert_content_relationship
-from ..similarity.lsh import candidate_pairs
+from ..similarity.lsh import iter_candidate_pairs
 from ..similarity.minhash import SIGNATURE_VERSION, estimated_jaccard, minhash_signature
 from ..similarity.shingling import exact_jaccard, tokenize, word_shingles
 
 ALGORITHM = "text_minhash_lsh"
 ALGORITHM_VERSION = "1"
 _DOC_SUFFIXES = {".txt", ".md", ".csv", ".rst", ".log", ".docx", ".pdf"}
+
+
+def _scratch_dir(database) -> str | None:
+    """Directory for LSH candidate spill files: the inventory's folder, else the system default.
+
+    Staging spill runs beside the database keeps that traffic on the data volume (usually the one
+    with room for a large inventory) rather than a possibly small ``/tmp``. Falls back to ``None``
+    (system temp) for an in-memory or path-less database, so this never fabricates a directory.
+    """
+    path = getattr(database, "path", None)
+    if path is None:
+        return None
+    path = Path(path)
+    if path.name == ":memory:" or not path.parent.is_dir():
+        return None
+    return str(path.parent)
 
 
 def _config_fingerprint(config) -> str:
@@ -96,14 +113,16 @@ def _ensure_document_objects(database, config, scope) -> None:
     marks = ",".join("?" for _ in _DOC_SUFFIXES)
     entry_sql, entry_params = scope.entry_id_sql()
     stream = stream_identity_candidates(
-        database.reader(),
+        database,
         f"""SELECT e.id,e.scan_run_id,e.absolute_path,e.device_id,e.inode_or_file_id,e.nlink
             FROM filesystem_entries e LEFT JOIN entry_content_links l ON l.entry_id=e.id
             WHERE e.entry_type='file' AND l.entry_id IS NULL AND e.id IN ({entry_sql})
-              AND lower(e.suffix) IN ({marks}){{keyset}}""",
+              AND lower(e.suffix) IN ({marks})""",
         (*entry_params, *_DOC_SUFFIXES),
     )
-    ensure_content_identity(database, config, stream, progress_phase="hashing documents")
+    ensure_content_identity(
+        database, config, stream, scan_run_id=scope.single_run_id, progress_phase="hashing documents"
+    )
 
 
 def run_document_minhash_analysis(
@@ -213,27 +232,36 @@ def run_document_minhash_analysis(
         counts["signatures"] += 1
     database.connect().commit()
 
-    for a_id, b_id in sorted(candidate_pairs(signatures, num_perm, lsh_threshold)):
-        counts["candidates"] += 1
-        exact = exact_jaccard(shingle_sets[a_id], shingle_sets[b_id])
-        if exact < verify_threshold:
-            continue  # LSH candidate not confirmed by exact verification
-        estimate = estimated_jaccard(signatures[a_id], signatures[b_id])
-        relationship = "NEAR_DUPLICATE_DOCUMENT" if exact >= 0.95 else "TEXTUALLY_SIMILAR"
-        upsert_content_relationship(
-            database,
-            "CONTENT_OBJECT",
-            a_id,
-            "CONTENT_OBJECT",
-            b_id,
-            relationship,
-            "TIER_5_PROBABILISTIC_SIMILARITY",
-            exact,
-            ALGORITHM,
-            ALGORITHM_VERSION,
-            fingerprint,
-            {"exact_jaccard": round(exact, 4), "minhash_estimate": round(estimate, 4)},
-            f"Shingle Jaccard {exact:.0%} (MinHash estimate {estimate:.0%}); review-only.",
+    # Stream candidates in sorted, de-duplicated order instead of materializing every pair: an LSH
+    # pass over a large corpus can imply far more candidate pairs than signatures, and only a
+    # fraction survive exact verification. ``closing`` guarantees the iterator's temporary spill
+    # directory is removed even if verification raises or a cancellation unwinds this loop.
+    with closing(
+        iter_candidate_pairs(
+            signatures, num_perm, lsh_threshold, scratch_dir=_scratch_dir(database)
         )
-        counts["relationships"] += 1
+    ) as pairs:
+        for a_id, b_id in pairs:
+            counts["candidates"] += 1
+            exact = exact_jaccard(shingle_sets[a_id], shingle_sets[b_id])
+            if exact < verify_threshold:
+                continue  # LSH candidate not confirmed by exact verification
+            estimate = estimated_jaccard(signatures[a_id], signatures[b_id])
+            relationship = "NEAR_DUPLICATE_DOCUMENT" if exact >= 0.95 else "TEXTUALLY_SIMILAR"
+            upsert_content_relationship(
+                database,
+                "CONTENT_OBJECT",
+                a_id,
+                "CONTENT_OBJECT",
+                b_id,
+                relationship,
+                "TIER_5_PROBABILISTIC_SIMILARITY",
+                exact,
+                ALGORITHM,
+                ALGORITHM_VERSION,
+                fingerprint,
+                {"exact_jaccard": round(exact, 4), "minhash_estimate": round(estimate, 4)},
+                f"Shingle Jaccard {exact:.0%} (MinHash estimate {estimate:.0%}); review-only.",
+            )
+            counts["relationships"] += 1
     return counts

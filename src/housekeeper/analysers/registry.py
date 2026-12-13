@@ -226,41 +226,19 @@ def _run_content_analysis(
     ):
         raise ValueError(f"unknown source id {scope.source_id}")
 
-    entry_sql, entry_params = scope.entry_id_sql()
-    # Ordered so inode-mates are adjacent: on a first full scan of a snapshot-style backup drive,
-    # this is what lets the identity service read a hard-linked file once instead of once per
-    # snapshot. Content-object id allocation order is not semantic (grouping orders by digest), so
-    # the change is invisible downstream.
-    # Keyset-paged so a multi-hour hashing stage never holds one read snapshot (which would pin the
-    # WAL against the identity writer's per-batch commits); the ordering that keeps inode-mates
-    # adjacent for hard-link reuse is the keyset's own order.
+    where, params = scope.entry_query()
+    if analyser_name not in (None, "all"):
+        where += " AND e.suffix IN (" + ",".join("?" for _ in suffixes) + ")"
+        params = (*params, *sorted(suffixes))
     candidates = stream_identity_candidates(
-        database.reader(),
-        f"""SELECT e.id,e.scan_run_id,e.absolute_path,e.suffix,e.size_bytes,e.device_id,e.inode_or_file_id,e.nlink
-            FROM filesystem_entries e
+        database,
+        f"""SELECT e.id,e.device_id,e.inode_or_file_id FROM filesystem_entries e
             LEFT JOIN entry_content_links l ON l.entry_id=e.id
-            WHERE e.entry_type='file' AND l.entry_id IS NULL AND e.id IN ({entry_sql}){{keyset}}""",
-        entry_params,
+            {scope.evidence_joins()} WHERE l.entry_id IS NULL AND {where}""",
+        params, job_id=job_id,
     )
-    eligible = (
-        dict(entry)
-        for entry in candidates
-        if analyser_name in (None, "all") or entry["suffix"] in suffixes
-    )
+    eligible = (dict(entry) for entry in candidates)
 
-    # A denominator for the identity phase so a multi-day hash stage shows a percentage rather than a
-    # bare climbing count. Counts unlinked files in scope: exact for an all-analyser pass (the common
-    # case), a slight over-estimate for a single narrow analyser whose suffix filter the service
-    # applies as it streams. The per-spec parse phase below revises the estimate to its own work.
-    if job_id:
-        identity_total = _count(
-            database.reader(),
-            f"""SELECT e.id FROM filesystem_entries e
-                LEFT JOIN entry_content_links l ON l.entry_id=e.id
-                WHERE e.entry_type='file' AND l.entry_id IS NULL AND e.id IN ({entry_sql})""",
-            entry_params,
-        )
-        update_job(database, job_id, total_estimate=identity_total, current_item="identity")
     # Evict the page cache after hashing content the parse stage will never open — a file above the
     # analysis size ceiling, or a suffix no analyser handles — so a long scan of large media does not
     # push the database's own hot pages out of cache. Anything a parser *will* re-read is left cached.
@@ -284,7 +262,7 @@ def _run_content_analysis(
         config,
         eligible,
         job_id,
-        workers=int(performance_profile(config)["full_hash_workers"]),
+        scan_run_id=scope.single_run_id,
         record_errors=False,
         drop_cache=_drop_after_hash,
         progress_phase="identity",

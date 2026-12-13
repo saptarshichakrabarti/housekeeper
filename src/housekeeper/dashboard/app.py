@@ -1,5 +1,7 @@
 """Local, bounded dashboard.  It can record review decisions but never moves data."""
 
+import base64
+import binascii
 import hashlib
 import json
 import secrets
@@ -103,50 +105,441 @@ def create_app(
     # Reap jobs stranded by a previous process (a killed CLI run, a restarted dashboard) up front,
     # so the very first page load already shows honest state instead of stale "running" rows.
     maybe_reconcile()
-    navigation: list[dict[str, object]] = []
-    action_items: list[tuple[str, str]] = []
-    if runner is not None:
-        action_items.append(("control", "Run"))
-    if action_items:
-        navigation.append({"label": "Actions", "items": action_items})
-    navigation.extend(
-        [
+    def build_navigation(active_path: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Build the primary desktop/mobile navigation model with current item & group state."""
+        badges = service.nav_badges()
+        active_runs = max(badges.active_runs, 1) if _runner_busy() else badges.active_runs
+
+        def mark_items(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+            out: list[dict[str, Any]] = []
+            has_active = False
+            for item in items:
+                is_current = item.get("path") is not None and item["path"] == active_path
+                if is_current:
+                    has_active = True
+                out.append({**item, "current": is_current})
+            return out, has_active
+
+        find_savings_items, fs_primary_active = mark_items(
+            [
+                {
+                    "href": "/wizard",
+                    "path": "wizard",
+                    "label": "Guided duplicate review",
+                    "description": "Preview & apply bulk duplicate rules",
+                },
+                {
+                    "href": "/duplicates",
+                    "path": "duplicates",
+                    "label": "All duplicate groups",
+                    "description": "Exact-content groups by reclaimable space",
+                },
+            ]
+        )
+        find_savings_advanced, fs_advanced_active = mark_items(
+            [
+                {
+                    "href": "/advanced-duplicates",
+                    "path": "advanced-duplicates",
+                    "label": "Advanced duplicates",
+                    "description": "Tiered similarity & content relationships",
+                },
+                {
+                    "href": "/chunk-overlap",
+                    "path": "chunk-overlap",
+                    "label": "Chunk overlap",
+                    "description": "Partial shared-chunk matches",
+                },
+            ]
+        )
+        explore_items, explore_active = mark_items(
+            [
+                {"href": "/documents", "path": "documents", "label": "Documents"},
+                {"href": "/images", "path": "images", "label": "Images"},
+                {"href": "/projects", "path": "projects", "label": "Projects"},
+                {"href": "/events", "path": "events", "label": "Events"},
+                {"href": "/derivations", "path": "derivations", "label": "Derivations"},
+                {"href": "/backups", "path": "backups", "label": "Backups"},
+                {"href": "/record-series", "path": "record-series", "label": "Record series"},
+                {"href": "/preservation", "path": "preservation", "label": "Preservation"},
+                {"href": "/treemap", "path": "treemap", "label": "Treemap"},
+            ]
+        )
+        more_items, more_active = mark_items(
+            [
+                {
+                    "href": "/coverage",
+                    "path": "coverage",
+                    "label": "Coverage",
+                    "description": "Verified copies across drives",
+                },
+                {
+                    "href": "/graph",
+                    "path": "graph",
+                    "label": "Graph",
+                    "description": "Interactive folder & relationship map",
+                },
+                {
+                    "href": "/learning",
+                    "path": "learning",
+                    "label": "Learning",
+                    "description": "Active-learning suggestion models",
+                },
+                {
+                    "href": "/manifests",
+                    "path": "manifests",
+                    "label": "Manifests",
+                    "description": "Review sessions & CLI move manifests",
+                },
+            ]
+        )
+        more_diagnostics, _ = mark_items(
+            [
+                {
+                    "href": "/activity?view=stages",
+                    "path": None,
+                    "label": "Pipeline stages",
+                    "description": "Per-stage job telemetry & diagnostics",
+                },
+                {
+                    "href": "/review?classification=ERROR",
+                    "path": None,
+                    "label": "Analysis errors",
+                    "description": "Items flagged with analysis errors",
+                },
+            ]
+        )
+
+        nav_items: list[dict[str, Any]] = [
             {
+                "kind": "link",
+                "id": "overview",
+                "label": "Overview",
+                "href": "/",
+                "current": active_path == "",
+                "badge": None,
+            },
+            {
+                "kind": "dropdown",
+                "id": "find-savings",
+                "label": "Find savings",
+                "align": "start",
+                "columns": 1,
+                "active": fs_primary_active or fs_advanced_active,
+                "items": find_savings_items,
+                "advanced_label": "Advanced options",
+                "advanced_items": find_savings_advanced,
+                "advanced_open": fs_advanced_active,
+                "badge": (
+                    {
+                        "kind": "bytes",
+                        "value": badges.reclaimable_bytes,
+                        "tone": "ok",
+                        "title": "Estimated reclaimable duplicate space (cached current summary)",
+                    }
+                    if badges.reclaimable_bytes
+                    else None
+                ),
+            },
+            {
+                "kind": "link",
+                "id": "review",
                 "label": "Review",
-                "items": [
-                    ("review", "Review"),
-                    ("duplicates", "Duplicates"),
-                    ("wizard", "Dupe wizard"),
-                    ("advanced-duplicates", "Advanced dupes"),
-                    ("chunk-overlap", "Chunk overlap"),
-                ],
+                "href": "/review",
+                "current": active_path == "review",
+                "badge": (
+                    {
+                        "kind": "count",
+                        "value": badges.pending_review,
+                        "tone": "neutral",
+                        "title": f"{badges.pending_review:,} review candidates pending (cached current summary)",
+                    }
+                    if badges.pending_review
+                    else None
+                ),
             },
             {
-                "label": "Insights",
-                "items": [
-                    ("documents", "Documents"),
-                    ("images", "Images"),
-                    ("projects", "Projects"),
-                    ("events", "Events"),
-                    ("derivations", "Derivations"),
-                    ("backups", "Backups"),
-                    ("record-series", "Record series"),
-                    ("preservation", "Preservation"),
-                    ("coverage", "Coverage"),
-                    ("treemap", "Treemap"),
-                ],
+                "kind": "dropdown",
+                "id": "explore",
+                "label": "Explore",
+                "align": "start",
+                "columns": 2,
+                "active": explore_active,
+                "items": explore_items,
+                "advanced_items": [],
+                "advanced_open": False,
+                "badge": None,
             },
             {
-                "label": "System",
-                "items": [
-                    ("activity", "Activity"),
-                    ("graph", "Graph"),
-                    ("learning", "Learning"),
-                    ("manifests", "Manifests"),
-                ],
+                "kind": "link",
+                "id": "activity",
+                "label": "Activity",
+                "href": "/activity",
+                "current": active_path == "activity",
+                "badge": (
+                    {
+                        "kind": "count",
+                        "value": active_runs,
+                        "tone": "active",
+                        "title": f"{active_runs} active operation{'s' if active_runs != 1 else ''}",
+                    }
+                    if active_runs > 0
+                    else None
+                ),
+            },
+            {
+                "kind": "dropdown",
+                "id": "more",
+                "label": "More",
+                "align": "end",
+                "columns": 1,
+                "active": more_active,
+                "items": more_items,
+                "section_label": "Diagnostics",
+                "section_items": more_diagnostics,
+                "advanced_items": [],
+                "advanced_open": False,
+                "badge": None,
             },
         ]
-    )
+        nav_cta: dict[str, Any] | None = (
+            {
+                "label": "Scan & analyse",
+                "href": "/control",
+                "current": active_path == "control",
+            }
+            if runner is not None
+            else None
+        )
+        return nav_items, nav_cta
+
+    def build_overview_journey(model) -> dict[str, Any]:
+        """Derive the Overview's numbered journey and contextual next action from honest state."""
+        has_run = runner is not None
+        running = _runner_busy() or model.active_runs > 0
+        control_href = "/control" if has_run else None
+
+        def step(label: str, note: str, state: str, href: str | None) -> dict[str, Any]:
+            return {"label": label, "note": note, "state": state, "href": href}
+
+        if running:
+            scan_state = "done" if model.has_completed_scan else "current"
+            analyse_state = "current" if model.has_completed_scan else "upcoming"
+            return {
+                "state": "running",
+                "tone": "active",
+                "badge_tone": "cobalt",
+                "status_label": "Operation running",
+                "summary": "A scan or analysis job is active. Stay here or follow live progress in Activity.",
+                "primary_action": {"kind": "link", "label": "View live activity", "href": "/activity"},
+                "secondary_actions": (
+                    [{"label": "Open Scan & analyse", "href": "/control"}] if has_run else []
+                ),
+                "cli_hint": None,
+                "steps": [
+                    step("Scan", "Index drives", scan_state, control_href),
+                    step("Analyse", "Hash & classify", analyse_state, control_href),
+                    step("Find savings", "Triage duplicates", "upcoming", "/wizard"),
+                    step("Review", "Record decisions", "upcoming", "/review"),
+                    step("Move via CLI", "Manifest-verified", "upcoming", "/manifests"),
+                ],
+            }
+
+        if model.stale:
+            return {
+                "state": "stale",
+                "tone": "warn",
+                "badge_tone": "amber",
+                "status_label": "Summaries out of date",
+                "summary": (
+                    "A scan or analysis finished after these summaries were computed. "
+                    "Refresh summaries before acting on totals."
+                ),
+                "primary_action": (
+                    {"kind": "refresh", "label": "Refresh summaries"}
+                    if not read_only
+                    else None
+                ),
+                "secondary_actions": [{"label": "View activity", "href": "/activity"}],
+                "cli_hint": (
+                    "Dashboard is read-only — refresh summaries from a non-read-only session or the CLI."
+                    if read_only
+                    else None
+                ),
+                "steps": [
+                    step("Scan", "Index drives", "done" if model.has_completed_scan else "current", control_href),
+                    step("Analyse", "Hash & classify", "done" if model.has_analysis else "upcoming", control_href),
+                    step("Find savings", "Triage duplicates", "upcoming", "/wizard"),
+                    step("Review", "Record decisions", "upcoming", "/review"),
+                    step("Move via CLI", "Manifest-verified", "upcoming", "/manifests"),
+                ],
+            }
+
+        if not model.has_completed_scan:
+            return {
+                "state": "fresh",
+                "tone": "neutral",
+                "badge_tone": "cobalt",
+                "status_label": "Not scanned yet",
+                "summary": (
+                    "No drive has been indexed yet. Start with a read-only scan to build your inventory."
+                ),
+                "primary_action": (
+                    {"kind": "link", "label": "Start a scan", "href": "/control"}
+                    if has_run
+                    else None
+                ),
+                "secondary_actions": [],
+                "cli_hint": (
+                    None
+                    if has_run
+                    else "Run `housekeeper scan <path>` from the CLI to index a drive (this dashboard cannot start operations)."
+                ),
+                "steps": [
+                    step("Scan", "Index drives", "current", control_href),
+                    step("Analyse", "Hash & classify", "upcoming", control_href),
+                    step("Find savings", "Triage duplicates", "upcoming", "/wizard"),
+                    step("Review", "Record decisions", "upcoming", "/review"),
+                    step("Move via CLI", "Manifest-verified", "upcoming", "/manifests"),
+                ],
+            }
+
+        if not model.has_analysis:
+            return {
+                "state": "scan_only",
+                "tone": "warn",
+                "badge_tone": "amber",
+                "status_label": "Scanned · not analysed",
+                "summary": (
+                    "Files are indexed, but duplicate detection and classification have not run yet. "
+                    "Reclaimable space and review candidates stay empty until analysis finishes."
+                ),
+                "primary_action": (
+                    {"kind": "link", "label": "Run analysis", "href": "/control"}
+                    if has_run
+                    else None
+                ),
+                "secondary_actions": [{"label": "Browse indexed files", "href": "/review?show_all=true"}],
+                "cli_hint": (
+                    None
+                    if has_run
+                    else "Run `housekeeper analyse all` and `housekeeper classify` from the CLI to find duplicates and review candidates."
+                ),
+                "steps": [
+                    step("Scan", "Index drives", "done", control_href),
+                    step("Analyse", "Hash & classify", "current", control_href),
+                    step("Find savings", "Triage duplicates", "upcoming", "/wizard"),
+                    step("Review", "Record decisions", "upcoming", "/review"),
+                    step("Move via CLI", "Manifest-verified", "upcoming", "/manifests"),
+                ],
+            }
+
+        if model.has_approved_decisions:
+            return {
+                "state": "review",
+                "tone": "ok",
+                "badge_tone": "emerald",
+                "status_label": "Approvals ready for CLI",
+                "summary": (
+                    "You have approved items recorded in a review session. "
+                    "Inspect or export your manifest, then move files via the CLI."
+                ),
+                "primary_action": {"kind": "link", "label": "Open manifest center", "href": "/manifests"},
+                "secondary_actions": [
+                    {"label": "Continue review queue", "href": "/review"},
+                    {"label": "Guided duplicate review", "href": "/wizard"},
+                ],
+                "cli_hint": (
+                    "Approving items in the dashboard only records review decisions — nothing is moved or deleted here. "
+                    "Run `housekeeper export-review`, `housekeeper validate-manifest`, then `housekeeper move-to-review --dry-run` in the CLI."
+                ),
+                "steps": [
+                    step("Scan", "Index drives", "done", control_href),
+                    step("Analyse", "Hash & classify", "done", control_href),
+                    step("Find savings", "Triage duplicates", "done", "/wizard"),
+                    step("Review", "Record decisions", "done", "/review"),
+                    step("Move via CLI", "Manifest-verified", "current", "/manifests"),
+                ],
+            }
+
+        if model.duplicate_groups > 0 and not model.has_any_decisions:
+            return {
+                "state": "results",
+                "tone": "ok",
+                "badge_tone": "emerald",
+                "status_label": "Savings found",
+                "summary": (
+                    "Verified exact duplicate groups are ready to triage. "
+                    "Preview a rule in Guided duplicate review or inspect individual groups first."
+                ),
+                "primary_action": {"kind": "link", "label": "Guided duplicate review", "href": "/wizard"},
+                "secondary_actions": [
+                    {"label": "All duplicate groups", "href": "/duplicates"},
+                    {"label": "Review queue", "href": "/review"},
+                ],
+                "cli_hint": (
+                    "Applying a rule or approving an item only records review decisions; "
+                    "moving files always requires exporting a manifest and running the CLI."
+                ),
+                "steps": [
+                    step("Scan", "Index drives", "done", control_href),
+                    step("Analyse", "Hash & classify", "done", control_href),
+                    step("Find savings", "Triage duplicates", "current", "/wizard"),
+                    step("Review", "Record decisions", "upcoming", "/review"),
+                    step("Move via CLI", "Manifest-verified", "upcoming", "/manifests"),
+                ],
+            }
+
+        if model.review_candidates > 0 or model.duplicate_groups > 0:
+            secondary = [{"label": "Manifest center", "href": "/manifests"}]
+            if model.duplicate_groups > 0:
+                secondary.append({"label": "Guided duplicate review", "href": "/wizard"})
+            return {
+                "state": "review",
+                "tone": "ok",
+                "badge_tone": "emerald",
+                "status_label": "Ready to review",
+                "summary": (
+                    "Review candidates are queued for decisions. Keep, protect, defer, or approve items "
+                    "before exporting a manifest."
+                ),
+                "primary_action": {"kind": "link", "label": "Open review queue", "href": "/review"},
+                "secondary_actions": secondary,
+                "cli_hint": (
+                    "Approving an item only saves a decision in the database — "
+                    "moving approved files stays a separate manifest-verified CLI step."
+                ),
+                "steps": [
+                    step("Scan", "Index drives", "done", control_href),
+                    step("Analyse", "Hash & classify", "done", control_href),
+                    step("Find savings", "Triage duplicates", "done", "/wizard"),
+                    step("Review", "Record decisions", "current", "/review"),
+                    step("Move via CLI", "Manifest-verified", "upcoming", "/manifests"),
+                ],
+            }
+
+        return {
+            "state": "no_results",
+            "tone": "neutral",
+            "badge_tone": "cobalt",
+            "status_label": "Analysed · no issues",
+            "summary": (
+                "Analysis completed with no exact duplicate groups or review candidates currently flagged."
+            ),
+            "primary_action": {"kind": "link", "label": "Explore space treemap", "href": "/treemap"},
+            "secondary_actions": [
+                {"label": "Browse all files", "href": "/review?show_all=true"},
+                *([{"label": "Run more analysers", "href": "/control"}] if has_run else []),
+            ],
+            "cli_hint": None,
+            "steps": [
+                step("Scan", "Index drives", "done", control_href),
+                step("Analyse", "Hash & classify", "done", control_href),
+                step("Find savings", "Triage duplicates", "done", "/wizard"),
+                step("Review", "Record decisions", "done", "/review"),
+                step("Move via CLI", "Manifest-verified", "upcoming", "/manifests"),
+            ],
+        }
 
     def guard(token: str | None) -> None:
         if read_only:
@@ -155,8 +548,14 @@ def create_app(
             raise HTTPException(403, "CSRF validation failed")
 
     def page(
-        title: str, body: str, *, scripts: str = "", active_path: str = ""
+        title: str,
+        body: str,
+        *,
+        scripts: str = "",
+        active_path: str = "",
+        breadcrumbs: list[tuple[str, str | None]] | None = None,
     ) -> HTMLResponse:
+        nav_items, nav_cta = build_navigation(active_path)
         return HTMLResponse(
             templates.get_template("base.html").render(
                 title=title,
@@ -165,8 +564,11 @@ def create_app(
                 app_css_version=(static_dir / "app.css").stat().st_mtime_ns,
                 theme_switch_version=(static_dir / "theme-switch.js").stat().st_mtime_ns,
                 csrf_token=csrf_token,
-                navigation=navigation,
+                nav_items=nav_items,
+                nav_cta=nav_cta,
+                breadcrumbs=breadcrumbs or [],
                 active_path=active_path,
+                read_only=read_only,
                 dashboard_js_version=(static_dir / "dashboard.js").stat().st_mtime_ns,
             )
         )
@@ -177,10 +579,17 @@ def create_app(
         *,
         scripts: str = "",
         active_path: str = "",
+        breadcrumbs: list[tuple[str, str | None]] | None = None,
         **context,
     ) -> HTMLResponse:
         body = templates.get_template(template_name).render(**context)
-        return page(title, body, scripts=scripts, active_path=active_path)
+        return page(
+            title,
+            body,
+            scripts=scripts,
+            active_path=active_path,
+            breadcrumbs=breadcrumbs,
+        )
 
     def template_fragment(template_name: str, **context) -> HTMLResponse:
         return HTMLResponse(templates.get_template(template_name).render(**context))
@@ -240,7 +649,7 @@ def create_app(
         )
         if empty_message is None:
             empty_html = (
-                'No results yet — run the relevant analysis from the <a href="/control">Run page</a>.'
+                'No results yet — run the relevant analysis from <a href="/control">Scan &amp; analyse</a>.'
                 if runner is not None
                 else "No results yet — analysis has not produced matching records."
             )
@@ -545,7 +954,7 @@ def create_app(
             empty_message = "No pipeline stages match these filters."
         else:
             empty_message = (
-                'No runs yet — start a scan or analysis from the <a href="/control">Run page</a>.'
+                'No runs yet — start a scan or analysis from <a href="/control">Scan &amp; analyse</a>.'
                 if runner is not None
                 else "No runs have been recorded yet."
             )
@@ -636,10 +1045,12 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     def overview():
+        model = service.overview()
         return template_page(
-            "Housekeeper overview",
+            "Overview",
             "overview.html",
-            model=service.overview(),
+            model=model,
+            journey=build_overview_journey(model),
             can_refresh=not read_only,
             has_run_page=runner is not None,
             active_path="",
@@ -661,8 +1072,12 @@ def create_app(
                 # the same workspace). Recomputing is optional work; the drive has not changed.
                 pass
             service.invalidate_overview()
+        model = service.overview()
         body = templates.get_template("overview.html").render(
-            model=service.overview(), can_refresh=True, has_run_page=runner is not None
+            model=model,
+            journey=build_overview_journey(model),
+            can_refresh=True,
+            has_run_page=runner is not None,
         )
         return HTMLResponse(body)
 
@@ -884,13 +1299,22 @@ def create_app(
         return HTMLResponse("<p>Decision recorded.</p>")
 
     def explorer(
-        path: str, title: str, query: str, headings: list[str], limit: int
+        path: str,
+        title: str,
+        query: str,
+        headings: list[str],
+        limit: int,
+        *,
+        intro: str | None = None,
+        breadcrumbs: list[tuple[str, str | None]] | None = None,
     ) -> HTMLResponse:
         rows = reader.fetch_all(query, (limit,))
+        intro_html = intro if intro is not None else "<p>Bounded explorer; results are read-only.</p>"
         return page(
             title,
-            f"<p>Bounded explorer; results are read-only.</p>{rows_table(rows, headings)}",
+            f"{intro_html}{rows_table(rows, headings)}",
             active_path=path,
+            breadcrumbs=breadcrumbs,
         )
 
     def linked_rows_table(rows, headings: list[str], id_key: str, href_prefix: str) -> str:
@@ -907,7 +1331,7 @@ def create_app(
             )
             body += f"<tr>{cells}<td><a href='{href_prefix}/{int(row[id_key])}'>open</a></td></tr>"
         empty_message = (
-            'No results yet — run the relevant analysis from the <a href="/control">Run page</a>.'
+            'No results yet — run the relevant analysis from <a href="/control">Scan &amp; analyse</a>.'
             if runner is not None
             else "No results yet — analysis has not produced matching records."
         )
@@ -935,7 +1359,7 @@ def create_app(
         from ..review.wizard import RULES
 
         return template_page(
-            "Duplicate wizard",
+            "Guided duplicate review",
             "wizard.html",
             active_path="wizard",
             rules=RULES,
@@ -1011,43 +1435,279 @@ def create_app(
             comparable=len(sources) > 1,
         )
 
+    _DUPLICATE_SORTS: dict[str, tuple[str, str]] = {
+        "reclaimable": (
+            "reclaimable_bytes DESC,full_hash ASC,id ASC",
+            ("(reclaimable_bytes<? OR (reclaimable_bytes=? AND "
+            "(full_hash>? OR (full_hash=? AND id>?))))"),
+        ),
+        "members": (
+            "member_count DESC,id ASC",
+            "(member_count<? OR (member_count=? AND id>?))",
+        ),
+        "size": (
+            "size_bytes DESC,id ASC",
+            "(size_bytes<? OR (size_bytes=? AND id>?))",
+        ),
+    }
+
+    def _encode_duplicate_cursor(sort: str, validity: str, row: dict[str, Any]) -> str:
+        if sort == "reclaimable":
+            key: list[int | str] = [
+                int(row["reclaimable_bytes"]),
+                str(row["full_hash"]),
+                int(row["id"]),
+            ]
+        elif sort == "members":
+            key = [int(row["member_count"]), int(row["id"])]
+        else:
+            key = [int(row["size_bytes"]), int(row["id"])]
+        raw = json.dumps(
+            {"v": 1, "sort": sort, "validity": validity, "key": key},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    def _is_strict_int(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def _decode_duplicate_cursor(
+        token: str, expected_sort: str, current_validity: str
+    ) -> tuple[tuple[Any, ...] | None, int | None, str | None]:
+        invalid_msg = (
+            "This page link is invalid or malformed. Return to the first page to continue."
+        )
+        if not token or len(token) > 2048:
+            return None, 400, invalid_msg
+        try:
+            padded = token + "=" * (-len(token) % 4)
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+            if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != token:
+                raise ValueError("non-canonical cursor")
+            payload = json.loads(decoded.decode("utf-8"))
+        except (ValueError, UnicodeError, binascii.Error):
+            return None, 400, invalid_msg
+        if (
+            not isinstance(payload, dict)
+            or set(payload.keys()) != {"v", "sort", "validity", "key"}
+            or not _is_strict_int(payload["v"])
+            or payload["v"] != 1
+        ):
+            return None, 400, invalid_msg
+        cursor_sort = payload["sort"]
+        cursor_validity = payload["validity"]
+        raw_key = payload["key"]
+        if (
+            not isinstance(cursor_sort, str)
+            or cursor_sort not in _DUPLICATE_SORTS
+            or not isinstance(cursor_validity, str)
+            or not isinstance(raw_key, list)
+        ):
+            return None, 400, invalid_msg
+        if cursor_sort != expected_sort:
+            return (
+                None,
+                400,
+                ("This page link was created for a different sort order. "
+                "Return to the first page to browse with the current sort."),
+            )
+        if expected_sort == "reclaimable":
+            if (
+                len(raw_key) != 3
+                or not _is_strict_int(raw_key[0])
+                or raw_key[0] < 0
+                or not isinstance(raw_key[1], str)
+                or len(raw_key[1]) > 256
+                or not _is_strict_int(raw_key[2])
+                or raw_key[2] < 1
+            ):
+                return None, 400, invalid_msg
+            after_key: tuple[Any, ...] = (int(raw_key[0]), str(raw_key[1]), int(raw_key[2]))
+        else:
+            if (
+                len(raw_key) != 2
+                or not _is_strict_int(raw_key[0])
+                or raw_key[0] < 0
+                or not _is_strict_int(raw_key[1])
+                or raw_key[1] < 1
+            ):
+                return None, 400, invalid_msg
+            after_key = (int(raw_key[0]), int(raw_key[1]))
+        if cursor_validity != current_validity:
+            return (
+                None,
+                409,
+                ("This page link is out of date because duplicate groups or scans have changed. "
+                "Return to the first page to view the current results."),
+            )
+        return after_key, None, None
+
     @app.get("/duplicates", response_class=HTMLResponse)
     def duplicates(
-        limit: int = Query(page_size, ge=1, le=maximum_page_size), sort: str = Query("reclaimable")
+        limit: int = Query(page_size, ge=1, le=maximum_page_size),
+        sort: str = Query("reclaimable"),
+        cursor: str | None = Query(default=None),
     ):
-        order_by = {
-            "reclaimable": "reclaimable_bytes DESC,g.id",
-            "members": "g.member_count DESC,g.id",
-            "size": "g.size_bytes DESC,g.id",
-        }
-        if sort not in order_by:
+        if sort not in _DUPLICATE_SORTS:
             raise HTTPException(422, "invalid duplicate sort")
-        rows = reader.fetch_all(
-            f"""SELECT g.id,g.full_hash,g.member_count,g.size_bytes,g.distinct_inode_count,
-                       g.size_bytes*(g.distinct_inode_count-1) reclaimable_bytes,g.canonical_entry_id,
-                       (SELECT rg.id FROM current_exact_duplicate_members dm
-                        JOIN entry_content_links ecl ON ecl.entry_id=dm.entry_id
-                        JOIN current_relationship_group_members rgm ON rgm.content_object_id=ecl.content_object_id
-                        JOIN current_relationship_groups rg ON rg.id=rgm.group_id AND rg.group_type='IMAGE_SIMILARITY'
-                        WHERE dm.group_id=g.id ORDER BY rg.id LIMIT 1) image_group_id
-                FROM current_exact_duplicate_groups g ORDER BY {order_by[sort]} LIMIT ?""",
-            (limit,),
+        from ..reports import duplicate_ranking as ranking
+
+        ranking_state = ranking.current_state(reader) if sort == "reclaimable" else None
+        current_validity = (
+            str(ranking_state["validity_key"])
+            if ranking_state is not None
+            else ranking.validity_key(reader)
         )
-        groups = []
-        for row in rows:
-            group = dict(row)
-            image_group_id = group.get("image_group_id")
-            group["has_contact_sheet"] = bool(
-                image_group_id and _contact_sheet_file(int(image_group_id)) is not None
+        first_url = f"/duplicates?{urlencode({'sort': sort, 'limit': limit})}"
+
+        after_key: tuple[Any, ...] | None = None
+        if cursor is not None:
+            after_key, error_status, error_message = _decode_duplicate_cursor(
+                cursor, sort, current_validity
             )
-            groups.append(group)
+            if error_status is not None:
+                response = template_page(
+                    "Duplicate explorer",
+                    "duplicates.html",
+                    groups=[],
+                    sort=sort,
+                    limit=limit,
+                    default_limit=page_size,
+                    has_run_page=runner is not None,
+                    active_path="duplicates",
+                    is_paged=True,
+                    first_url=first_url,
+                    next_url="",
+                    cursor_error=error_message,
+                )
+                response.status_code = error_status
+                return response
+
+        groups: list[dict[str, Any]] = []
+        has_next = False
+        if ranking_state is not None:
+            ranking_after: tuple[int, str, int] | None = (
+                (int(after_key[0]), str(after_key[1]), int(after_key[2]))
+                if after_key is not None
+                else None
+            )
+            ranked_rows = ranking.page(
+                reader, ranking_state, limit=limit + 1, after=ranking_after
+            )
+            has_next = len(ranked_rows) > limit
+            page_rows = ranked_rows[:limit]
+            meta_by_id: dict[int, dict[str, Any]] = {}
+            if page_rows:
+                group_ids = [int(row["id"]) for row in page_rows]
+                meta_rows = reader.fetch_all(
+                    """SELECT g.id,
+                              COALESCE(
+                                MAX(CASE WHEN m.entry_id=g.canonical_entry_id THEN m.entry_id END),
+                                MIN(m.entry_id)
+                              ) canonical_entry_id,
+                              (SELECT rg.id FROM current_exact_duplicate_members dm
+                               JOIN entry_content_links ecl ON ecl.entry_id=dm.entry_id
+                               JOIN current_relationship_group_members rgm
+                                 ON rgm.content_object_id=ecl.content_object_id
+                               JOIN current_relationship_groups rg
+                                 ON rg.id=rgm.group_id AND rg.group_type='IMAGE_SIMILARITY'
+                               WHERE dm.group_id=g.id ORDER BY rg.id LIMIT 1) image_group_id
+                       FROM exact_duplicate_groups g
+                       JOIN current_exact_duplicate_members m ON m.group_id=g.id
+                       WHERE g.id IN (SELECT value FROM json_each(?))
+                       GROUP BY g.id""",
+                    (json.dumps(group_ids),),
+                )
+                meta_by_id = {int(row["id"]): dict(row) for row in meta_rows}
+            for row in page_rows:
+                gid = int(row["id"])
+                meta = meta_by_id.get(gid, {})
+                image_group_id = meta.get("image_group_id")
+                groups.append(
+                    {
+                        "id": gid,
+                        "full_hash": row["full_hash"],
+                        "member_count": int(row["member_count"]),
+                        "size_bytes": int(row["size_bytes"]),
+                        "distinct_inode_count": int(row["physical"]),
+                        "reclaimable_bytes": int(row["redundant_bytes"]),
+                        "canonical_entry_id": meta.get("canonical_entry_id"),
+                        "image_group_id": image_group_id,
+                        "has_contact_sheet": bool(
+                            image_group_id and _contact_sheet_file(int(image_group_id)) is not None
+                        ),
+                    }
+                )
+        else:
+            order_sql, after_sql = _DUPLICATE_SORTS[sort]
+            where_sql = "1"
+            params: list[Any] = []
+            if after_key is not None:
+                where_sql = after_sql
+                if sort == "reclaimable":
+                    params.extend(
+                        [after_key[0], after_key[0], after_key[1], after_key[1], after_key[2]]
+                    )
+                else:
+                    params.extend([after_key[0], after_key[0], after_key[1]])
+            params.append(limit + 1)
+            rows = reader.fetch_all(
+                f"""WITH ranked AS (
+                        SELECT g.id,g.full_hash,g.member_count,g.size_bytes,g.distinct_inode_count,
+                               g.size_bytes*(g.distinct_inode_count-1) reclaimable_bytes,
+                               g.canonical_entry_id
+                        FROM current_exact_duplicate_groups g
+                    ),
+                    paged AS (
+                        SELECT id,full_hash,member_count,size_bytes,distinct_inode_count,
+                               reclaimable_bytes,canonical_entry_id
+                        FROM ranked
+                        WHERE {where_sql}
+                        ORDER BY {order_sql}
+                        LIMIT ?
+                    )
+                    SELECT p.id,p.full_hash,p.member_count,p.size_bytes,p.distinct_inode_count,
+                           p.reclaimable_bytes,p.canonical_entry_id,
+                           (SELECT rg.id FROM current_exact_duplicate_members dm
+                            JOIN entry_content_links ecl ON ecl.entry_id=dm.entry_id
+                            JOIN current_relationship_group_members rgm
+                              ON rgm.content_object_id=ecl.content_object_id
+                            JOIN current_relationship_groups rg
+                              ON rg.id=rgm.group_id AND rg.group_type='IMAGE_SIMILARITY'
+                            WHERE dm.group_id=p.id ORDER BY rg.id LIMIT 1) image_group_id
+                    FROM paged p
+                    ORDER BY {order_sql}""",
+                tuple(params),
+            )
+            has_next = len(rows) > limit
+            for row in rows[:limit]:
+                group = dict(row)
+                image_group_id = group.get("image_group_id")
+                group["has_contact_sheet"] = bool(
+                    image_group_id and _contact_sheet_file(int(image_group_id)) is not None
+                )
+                groups.append(group)
+
+        next_url = ""
+        if has_next and groups:
+            next_cursor = _encode_duplicate_cursor(sort, current_validity, groups[-1])
+            next_url = (
+                f"/duplicates?{urlencode({'sort': sort, 'limit': limit, 'cursor': next_cursor})}"
+            )
+
         return template_page(
             "Duplicate explorer",
             "duplicates.html",
             groups=groups,
             sort=sort,
+            limit=limit,
+            default_limit=page_size,
             has_run_page=runner is not None,
             active_path="duplicates",
+            is_paged=cursor is not None,
+            first_url=first_url,
+            next_url=next_url,
+            cursor_error=None,
         )
 
     @app.get("/fragments/duplicates/{group_id}", response_class=HTMLResponse)
@@ -1081,6 +1741,11 @@ def create_app(
             "SELECT relationship_type,evidence_tier,source_id,target_id,round(confidence,3) confidence,explanation FROM current_content_relationships WHERE status='ACTIVE' ORDER BY evidence_tier,id LIMIT ?",
             ["relationship_type", "evidence_tier", "source_id", "target_id", "confidence", "explanation"],
             limit,
+            breadcrumbs=[
+                ("Overview", "/"),
+                ("Find savings", "/wizard"),
+                ("Advanced duplicates", None),
+            ],
         )
 
     @app.get("/chunk-overlap", response_class=HTMLResponse)
@@ -1091,6 +1756,11 @@ def create_app(
             "SELECT content_object_a_id,content_object_b_id,shared_chunk_bytes,round(overlap_a_in_b,3) overlap_a_in_b,round(overlap_b_in_a,3) overlap_b_in_a,round(weighted_jaccard,3) weighted_jaccard FROM current_content_overlap_results ORDER BY shared_chunk_bytes DESC LIMIT ?",
             ["content_object_a_id", "content_object_b_id", "shared_chunk_bytes", "overlap_a_in_b", "overlap_b_in_a", "weighted_jaccard"],
             limit,
+            breadcrumbs=[
+                ("Overview", "/"),
+                ("Find savings", "/wizard"),
+                ("Chunk overlap", None),
+            ],
         )
 
     @app.get("/derivations", response_class=HTMLResponse)
@@ -1154,6 +1824,12 @@ def create_app(
             content_object_id=content_object_id,
             items=items,
             active_path="derivations",
+            breadcrumbs=[
+                ("Overview", "/"),
+                ("Explore", None),
+                ("Derivations", "/derivations"),
+                (f"Content object #{content_object_id}", None),
+            ],
         )
 
     @app.get("/events", response_class=HTMLResponse)
@@ -1238,6 +1914,12 @@ def create_app(
             right=right,
             evidence=evidence,
             active_path="backups",
+            breadcrumbs=[
+                ("Overview", "/"),
+                ("Explore", None),
+                ("Backups", "/backups"),
+                (f"Comparison #{relationship_id}", None),
+            ],
         )
 
     @app.get("/documents", response_class=HTMLResponse)
@@ -1323,6 +2005,12 @@ def create_app(
             members=detailed,
             has_contact_sheet=_contact_sheet_file(group_id) is not None,
             active_path="images",
+            breadcrumbs=[
+                ("Overview", "/"),
+                ("Explore", None),
+                ("Images", "/images"),
+                (f"Group #{group_id}", None),
+            ],
         )
 
     @app.get("/contact-sheets/{group_id}.jpg")
@@ -1388,11 +2076,23 @@ def create_app(
         if selected_run_id is not None:
             query["run_id"] = selected_run_id
         fragment_url = f"/fragments/jobs?{escape(urlencode(query), quote=True)}"
+        crumbs: list[tuple[str, str | None]] = []
+        if view == "stages" and selected_run_id is not None:
+            crumbs = [
+                ("Overview", "/"),
+                ("Activity", "/activity"),
+                (f"Run #{selected_run_id} stages", None),
+            ]
+        elif view == "stages":
+            crumbs = [("Overview", "/"), ("Activity", "/activity"), ("Stages", None)]
+        elif selected_run_id is not None:
+            crumbs = [("Overview", "/"), ("Activity", "/activity"), (f"Run #{selected_run_id}", None)]
         # Only a one-shot load: the fragment itself decides whether to keep polling (see below).
         return page(
             "Activity",
             f"<section hx-get='{fragment_url}' hx-trigger='load'>Loading…</section>",
             active_path="activity",
+            breadcrumbs=crumbs,
         )
 
     ACTIVE_JOB_STATES = {"PENDING", "RUNNING", "PAUSING", "CANCELLING"}
@@ -1706,6 +2406,8 @@ def create_app(
                     read_only=read_only,
                     analyse_kinds=analyse_KINDS,
                     report_kinds=REPORT_KINDS,
+                    pipeline=service.pipeline_status(),
+                    runner_busy=_runner_busy(),
                 )
             )
             if job_started:
@@ -1713,11 +2415,21 @@ def create_app(
                 response.headers["HX-Trigger"] = "job-started"
             return response
 
+        # The four named pipeline actions the dashboard exposes, each a thin, guarded wrapper over a
+        # real supported flow. None of them moves or deletes anything — Inventory scans (read-only on
+        # the source), and the other three are analysis passes over the already-committed inventory.
+        def _require_evidence() -> None:
+            """Analysis actions need a durable COMPLETE scan; refuse on incomplete evidence."""
+            if not service.pipeline_status().has_complete_scan:
+                raise HTTPException(
+                    409, "no completed scan yet — run Inventory first (analysis needs real evidence)"
+                )
+
         @app.get("/control", response_class=HTMLResponse)
         def control_page():
             folder_picker_version = (static_dir / "folder-picker.js").stat().st_mtime_ns
             return template_page(
-                "Run",
+                "Scan & analyse",
                 "control.html",
                 read_only=read_only,
                 analyse_kinds=analyse_KINDS,
@@ -1727,9 +2439,80 @@ def create_app(
                 active_path="control",
             )
 
+        @app.post("/control/exact-copies", response_class=HTMLResponse)
+        def control_exact_copies(x_csrf_token: str | None = Header(default=None)):
+            guard(x_csrf_token)
+            _require_evidence()
+            if runner.submit("analyse", kind="exact-duplicates") == "busy":
+                raise HTTPException(409, "an operation is already running")
+            return control_fragment(job_started=True)
+
+        @app.post("/control/compare-drives", response_class=HTMLResponse)
+        def control_compare_drives(x_csrf_token: str | None = Header(default=None)):
+            guard(x_csrf_token)
+            _require_evidence()
+            if runner.submit("analyse", kind="directory-overlap") == "busy":
+                raise HTTPException(409, "an operation is already running")
+            return control_fragment(job_started=True)
+
+        @app.post("/control/deep-analysis", response_class=HTMLResponse)
+        def control_deep_analysis(x_csrf_token: str | None = Header(default=None)):
+            guard(x_csrf_token)
+            _require_evidence()
+            if runner.submit("analyse", kind="all") == "busy":
+                raise HTTPException(409, "an operation is already running")
+            return control_fragment(job_started=True)
+
+        @app.post("/control/retry", response_class=HTMLResponse)
+        def control_retry(
+            job_id: Annotated[int, Form(ge=1)],
+            x_csrf_token: str | None = Header(default=None),
+        ):
+            """Safe, source-scoped retry of a stopped pipeline via the runner's own resume path.
+
+            Resume is idempotent re-submission (see OperationRunner.resume); committed evidence is
+            reused, nothing unrelated is touched, and nothing is moved or deleted.
+
+            Only a stopped, un-superseded top-level scan/quickstart of a source is accepted here,
+            and that is checked (``validate_scan_retry``) *before* the runner is touched. The offer
+            the control panel renders is derived from the same rule, so the endpoint never resumes
+            something the UI would not have offered: not an analyse/classify/report job, not a job
+            a later successful scan of the same source has already superseded, and not a job whose
+            scope JSON is missing, malformed, or names no source. A rejected or unknown job_id is a
+            422, exactly as a malformed resume request was before.
+            """
+            guard(x_csrf_token)
+            if not service.validate_scan_retry(job_id):
+                raise HTTPException(422, "job is not a resumable source scan")
+            try:
+                accepted = runner.resume(database, job_id)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if accepted == "busy":
+                raise HTTPException(409, "an operation is already running")
+            return control_fragment(job_started=True)
+
         @app.get("/fragments/control", response_class=HTMLResponse)
         def control_status_fragment():
             return control_fragment()
+
+        @app.post("/control/inventory", response_class=HTMLResponse)
+        def control_inventory(
+            path: Annotated[str, Form()],
+            x_csrf_token: str | None = Header(default=None),
+        ):
+            """Index a drive and stop — metadata only, no content hashing and no analysis.
+
+            Deliberately distinct from ``/control/scan`` (the full quickstart pipeline): the
+            Inventory button used to dispatch quickstart and so pulled in deep hashing nobody
+            asked for. This runs only the scan stage.
+            """
+            guard(x_csrf_token)
+            if not Path(path).is_dir():
+                raise HTTPException(422, "path must be an existing directory")
+            if runner.submit("inventory", source=path) == "busy":
+                raise HTTPException(409, "an operation is already running")
+            return control_fragment(job_started=True)
 
         @app.post("/control/scan", response_class=HTMLResponse)
         def control_scan(
@@ -1826,6 +2609,17 @@ def create_app(
             "SELECT id,name,status,base_scan_run_id,analysis_snapshot_id,updated_at FROM review_sessions ORDER BY updated_at DESC LIMIT ?",
             ["id", "name", "status", "base_scan_run_id", "analysis_snapshot_id", "updated_at"],
             limit,
+            intro=(
+                "<p>Review sessions and exportable manifests. Recording or approving decisions in the "
+                '<a href="/review">Review queue</a> never moves files — export a manifest and run '
+                "<code>housekeeper validate-manifest</code> then "
+                "<code>housekeeper move-to-review --dry-run</code> in the CLI.</p>"
+            ),
+            breadcrumbs=[
+                ("Overview", "/"),
+                ("Review", "/review"),
+                ("Manifest center", None),
+            ],
         )
 
     @app.get("/search", response_class=HTMLResponse)
@@ -1848,6 +2642,7 @@ def create_app(
             limit=limit,
             truncated=len(rows) == limit,
             active_path="search",
+            breadcrumbs=[("Overview", "/"), (f"Search: {q}", None)],
         )
 
     @app.get("/api/overview")

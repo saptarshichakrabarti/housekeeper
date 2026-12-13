@@ -55,3 +55,57 @@ def test_full_containment_detected(config, database, tmp_path):
         "SELECT * FROM relationships WHERE relationship_type='MOSTLY_CONTAINED_IN'"
     )
     assert overlaps  # 'old' is fully contained in 'new'
+
+
+def test_shared_hash_fanout_cap_is_64():
+    from housekeeper.analysers.directory_overlap import MAX_SHARED_HASH_FANOUT
+
+    assert MAX_SHARED_HASH_FANOUT == 64
+    at_cap = {i: {"shared", f"own-{i}"} for i in range(64)}
+    over_cap = {i: {"shared", f"own-{i}"} for i in range(65)}
+    assert len(generate_candidate_directory_pairs(at_cap)) == 64 * 63 // 2
+    assert generate_candidate_directory_pairs(over_cap) == set()
+
+
+def test_distinctive_content_still_pairs_past_the_cap():
+    dirs = {i: {"shared", f"own-{i}"} for i in range(65)}
+    dirs[0].add("rare")
+    dirs[1].add("rare")
+    assert generate_candidate_directory_pairs(dirs) == {(0, 1)}
+
+
+def test_nested_folders_are_not_compared(config, database, tmp_path):
+    root = tmp_path / "src"
+    (root / "outer" / "inner").mkdir(parents=True)
+    (root / "other").mkdir()
+    for base in (root / "outer" / "inner", root / "other"):
+        (base / "a.txt").write_text("first body", encoding="utf-8")
+        (base / "b.txt").write_text("second body", encoding="utf-8")
+    config.section("directory_overlap")["minimum_files"] = 1
+    config.section("directory_overlap")["minimum_bytes"] = 0
+    DriveScanner(database, config).scan(root, incremental=False)
+    run_exact_duplicate_analysis(database, config)
+    run_directory_overlap_analysis(database, config)
+    ids = {
+        r["relative_path"]: r["id"]
+        for r in database.fetch_all(
+            "SELECT id,relative_path FROM filesystem_entries WHERE entry_type='directory'"
+        )
+    }
+    pairs = {
+        frozenset((r["source_id"], r["target_id"]))
+        for r in database.fetch_all(
+            "SELECT * FROM relationships WHERE relationship_type='MOSTLY_CONTAINED_IN'"
+        )
+    }
+    assert frozenset((ids["outer/inner"], ids["other"])) in pairs  # the real copy is still found
+    assert frozenset((ids["outer"], ids["outer/inner"])) not in pairs  # parent and child are not
+
+
+def test_same_relative_path_in_separate_runs_is_not_nested():
+    from housekeeper.analysers.directory_overlap import _is_nested
+
+    assert not _is_nested((1, "photos"), (2, "photos"))
+    assert not _is_nested((1, "photos"), (1, "photos-old"))
+    assert _is_nested((1, "photos"), (1, "photos/2020"))
+    assert _is_nested((1, ""), (1, "photos"))

@@ -118,3 +118,34 @@ def test_content_analysis_reused_after_unchanged_rescan(config, database, tmp_pa
     run_content_analysis(database, config, "documents")
     after = database.fetch_one("SELECT COUNT(*) n FROM content_objects")["n"]
     assert before == after == 1  # identical content analysed once
+
+
+def test_unknown_identity_cannot_carry_cached_hash_forward(config, database, tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "file").write_bytes(b"abc")
+    scanner = DriveScanner(database, config)
+    record = scanner._record_changes
+
+    def missing_identity(run_id, *args, **kwargs):
+        database.execute(
+            "UPDATE filesystem_entries SET device_id=NULL, inode_or_file_id=NULL "
+            "WHERE scan_run_id=? AND entry_type='file'",
+            (run_id,),
+        )
+        return record(run_id, *args, **kwargs)
+
+    monkeypatch.setattr(scanner, "_record_changes", missing_identity)
+    scanner.scan(root, incremental=True)
+    database.execute(
+        "INSERT INTO file_signatures(entry_id,full_hash,hash_algorithm,hash_status) "
+        "SELECT id,'old','sha256','HASHED' FROM filesystem_entries WHERE entry_type='file'"
+    )
+    database.connect().commit()
+    scanner.scan(root, incremental=True)
+    run = _latest_run(database)
+    assert _changes(database, run)["file"] == "CONTENT_POSSIBLY_CHANGED"
+    assert database.fetch_one(
+        "SELECT 1 FROM file_signatures s JOIN filesystem_entries e ON e.id=s.entry_id "
+        "WHERE e.scan_run_id=?", (run,)
+    ) is None

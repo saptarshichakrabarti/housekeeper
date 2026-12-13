@@ -6,6 +6,5 @@ guard every worker would re-run the whole command.
 
 from .cli import main
 
-
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -37,6 +37,14 @@ def _handle(backend: PythonBackend, request: dict[str, Any]) -> dict[str, Any]:
             arguments.get("quick_chunk_size", 1_048_576),
             arguments.get("middle_samples", 2),
         )
+    if operation == "identity_many":
+        return backend.identity_many(
+            arguments.get("items", []),
+            arguments.get("algorithm", "blake3"),
+            arguments.get("block_size", 8_388_608),
+            arguments.get("quick_chunk_size", 1_048_576),
+            arguments.get("middle_samples", 2),
+        )
     if operation == "chunk_file":
         return backend.chunk_file(
             arguments["path"],

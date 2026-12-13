@@ -14,13 +14,15 @@ def _ensure_all_hashed(database, config, scope) -> None:
 
     entry_sql, params = scope.entry_id_sql()
     stream = stream_identity_candidates(
-        database.reader(),
+        database,
         f"""SELECT e.id,e.scan_run_id,e.absolute_path,e.device_id,e.inode_or_file_id,e.nlink
            FROM filesystem_entries e LEFT JOIN entry_content_links l ON l.entry_id=e.id
-           WHERE e.entry_type='file' AND l.entry_id IS NULL AND e.id IN ({entry_sql}){{keyset}}""",
+           WHERE e.entry_type='file' AND l.entry_id IS NULL AND e.id IN ({entry_sql})""",
         params,
     )
-    ensure_content_identity(database, config, stream, progress_phase="hashing for uniqueness")
+    ensure_content_identity(
+        database, config, stream, scan_run_id=scope.single_run_id, progress_phase="hashing for uniqueness"
+    )
 
 
 def _collection_membership(database, scope):

@@ -213,3 +213,225 @@ def test_parallel_resume_matches_a_clean_scan(tmp_path, monkeypatch):
 
     clean = _scan_with_workers(root, tmp_path / "ws_clean", workers=4)
     assert resumed == clean
+
+
+def _chunk_config(tmp_path, workers=4, batch=7):
+    from housekeeper.config import load_config
+
+    config = load_config(workspace_override=tmp_path / "ws")
+    config.section("performance")["storage_profile"] = "ssd"
+    config.section("performance")["overrides"] = {"traversal_workers": workers}
+    config.section("scanner")["batch_size"] = batch
+    return config
+
+
+def test_chunked_walk_matches_serial_with_tiny_chunks(tmp_path, monkeypatch):
+    """A one-entry chunk bound exercises every chunk boundary; the inventory must not change."""
+    import housekeeper.scanner as scanner_module
+
+    root = _tree(tmp_path / "src", dirs=8, files_per_dir=9, depth=2)
+    serial = _scan_with_workers(root, tmp_path / "ws1", workers=1)
+    monkeypatch.setattr(scanner_module, "SCAN_CHUNK_ENTRIES", 1)
+    assert _scan_with_workers(root, tmp_path / "ws4", workers=4) == serial
+
+
+def test_giant_flat_directory_is_staged_in_bounded_chunks(tmp_path, monkeypatch):
+    """No chunk larger than the bound reaches the coordinator, and the first rows commit mid-read."""
+    import housekeeper.scanner as scanner_module
+
+    root = tmp_path / "src"
+    (root / "flat").mkdir(parents=True)
+    for i in range(300):
+        (root / "flat" / f"f{i:04d}.txt").write_text("x")
+    monkeypatch.setattr(scanner_module, "SCAN_CHUNK_ENTRIES", 16)
+    sizes: list[int] = []
+    real = DriveScanner._scan_directory_for_worker
+
+    def recording(self, *args):
+        for item in real(self, *args):
+            if item[0] == "chunk":
+                sizes.append(len(item[1]))
+            yield item
+
+    monkeypatch.setattr(DriveScanner, "_scan_directory_for_worker", recording)
+    inventory = _scan_with_workers(root, tmp_path / "ws", workers=3)
+    assert sum(1 for p, t, _ in inventory if t == "file") == 300
+    assert max(sizes) <= 16
+    assert sum(1 for n in sizes if n == 16) >= 300 // 16
+
+
+def test_chunked_walk_resumes_from_the_middle_of_a_directory(tmp_path, monkeypatch):
+    import housekeeper.scanner as scanner_module
+    from housekeeper.jobs import JobPaused
+
+    root = tmp_path / "src"
+    (root / "big").mkdir(parents=True)
+    for i in range(80):
+        (root / "big" / f"f{i:03d}.txt").write_text(f"payload {i}")
+    for s in range(4):
+        (root / f"sib{s}").mkdir()
+        (root / f"sib{s}" / "only.txt").write_text(f"sibling {s}")
+    monkeypatch.setattr(scanner_module, "SCAN_CHUNK_ENTRIES", 5)
+    config = _chunk_config(tmp_path)
+    db = Database(config.database_path)
+    db.initialize()
+    real_flush = DriveScanner._flush
+    flushes = {"n": 0}
+
+    def interrupting(self, batch, run_id, counts, processed, job_id, current, frontier=None):
+        real_flush(self, batch, run_id, counts, processed, job_id, current, frontier)
+        flushes["n"] += 1
+        if flushes["n"] == 4:
+            raise JobPaused("interrupt")
+
+    monkeypatch.setattr(DriveScanner, "_flush", interrupting)
+    try:
+        DriveScanner(db, config).scan(root, incremental=False)
+    except JobPaused:
+        pass
+    monkeypatch.setattr(DriveScanner, "_flush", real_flush)
+    DriveScanner(db, config).scan(root, resume=True, incremental=False)
+    assert db.fetch_one("SELECT COUNT(*) n FROM filesystem_entries WHERE name LIKE 'f%'")["n"] == 80
+    assert db.fetch_one("SELECT COUNT(*) n FROM filesystem_entries WHERE name='only.txt'")["n"] == 4
+    assert db.fetch_one("SELECT status FROM scan_runs ORDER BY id DESC LIMIT 1")["status"] == "COMPLETE"
+    db.close()
+
+
+def test_pause_with_blocked_readers_does_not_hang(tmp_path, monkeypatch):
+    """Readers parked on a full hand-off queue must be released when the coordinator stops."""
+    import threading
+
+    import housekeeper.scanner as scanner_module
+    from housekeeper.jobs import JobPaused
+
+    root = _tree(tmp_path / "src", dirs=6, files_per_dir=60)
+    monkeypatch.setattr(scanner_module, "SCAN_CHUNK_ENTRIES", 2)
+    config = _chunk_config(tmp_path, workers=4, batch=3)
+    db = Database(config.database_path)
+    db.initialize()
+    real_flush = DriveScanner._flush
+    seen = {"n": 0}
+
+    def interrupting(self, *args, **kwargs):
+        real_flush(self, *args, **kwargs)
+        seen["n"] += 1
+        if seen["n"] == 2:
+            raise JobPaused("stop")
+
+    monkeypatch.setattr(DriveScanner, "_flush", interrupting)
+    outcome: list[BaseException] = []
+
+    def run():
+        try:
+            DriveScanner(db, config).scan(root, incremental=False)
+        except BaseException as exc:  # noqa: BLE001
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(20)
+    assert not thread.is_alive(), "scan hung with readers blocked on the hand-off queue"
+    assert outcome and isinstance(outcome[0], JobPaused)
+    db.close()
+
+
+def test_truncated_directory_pauses_and_is_not_marked_staged(tmp_path, monkeypatch):
+    """A reader that stops at the error limit must park the scan, never leave a half-read directory
+    looking complete, even when healthy directories interleave and reset the shared error count."""
+    import housekeeper.scanner as scanner_module
+    from housekeeper.jobs import JobPaused
+
+    root = tmp_path / "src"
+    (root / "bad").mkdir(parents=True)
+    for i in range(30):
+        (root / "bad" / f"f{i:03d}.txt").write_text("x")
+    for s in range(6):
+        (root / f"ok{s}").mkdir()
+        for i in range(10):
+            (root / f"ok{s}" / f"g{i}.txt").write_text("y")
+    monkeypatch.setattr(scanner_module, "SCAN_CHUNK_ENTRIES", 2)
+    config = _chunk_config(tmp_path, workers=4, batch=100)
+    config.section("scanner")["pause_after_consecutive_errors"] = 5
+    db = Database(config.database_path)
+    db.initialize()
+    real_inspect = DriveScanner.inspect_entry
+
+    def failing(self, path, scan_root, *args, **kwargs):
+        record = real_inspect(self, path, scan_root, *args, **kwargs)
+        if record.entry_type == "file" and path.parent.name == "bad":
+            object.__setattr__(record, "read_error", "offline")
+        return record
+
+    monkeypatch.setattr(DriveScanner, "inspect_entry", failing)
+    try:
+        DriveScanner(db, config).scan(root, incremental=False)
+        raise AssertionError("scan should have paused")
+    except JobPaused:
+        pass
+    monkeypatch.setattr(DriveScanner, "inspect_entry", real_inspect)
+    DriveScanner(db, config).scan(root, resume=True, incremental=False)
+    assert db.fetch_one("SELECT COUNT(*) n FROM filesystem_entries WHERE name LIKE 'f%'")["n"] == 30
+    assert db.fetch_one("SELECT COUNT(*) n FROM filesystem_entries WHERE name LIKE 'g%'")["n"] == 60
+    db.close()
+
+
+def test_unreadable_directory_that_trips_the_breaker_stays_in_the_frontier(tmp_path, monkeypatch):
+    from housekeeper.jobs import JobPaused
+
+    root = tmp_path / "src"
+    (root / "locked").mkdir(parents=True)
+    (root / "locked" / "inside.txt").write_text("x")
+    (root / "locked" / "deeper").mkdir()
+    (root / "locked" / "deeper" / "more.txt").write_text("y")
+    (root / "other").mkdir()
+    (root / "other" / "o.txt").write_text("z")
+    config = _chunk_config(tmp_path, workers=2, batch=100)
+    config.section("scanner")["pause_after_consecutive_errors"] = 1
+    db = Database(config.database_path)
+    db.initialize()
+    real = DriveScanner._read_directory
+
+    def flaky(directory, sort_limit):
+        if directory.name == "locked":
+            raise OSError("transient")
+        return real(directory, sort_limit)
+
+    monkeypatch.setattr(DriveScanner, "_read_directory", staticmethod(flaky))
+    try:
+        DriveScanner(db, config).scan(root, incremental=False)
+        raise AssertionError("scan should have paused")
+    except JobPaused:
+        pass
+    monkeypatch.setattr(DriveScanner, "_read_directory", staticmethod(real))
+    DriveScanner(db, config).scan(root, resume=True, incremental=False)
+    names = {r["name"] for r in db.fetch_all("SELECT name FROM filesystem_entries")}
+    assert {"inside.txt", "more.txt", "o.txt"} <= names
+    db.close()
+
+
+def test_reader_reports_truncation_at_the_error_limit(tmp_path, monkeypatch):
+    root = tmp_path / "src"
+    root.mkdir()
+    for i in range(20):
+        (root / f"f{i:03d}.txt").write_text("x")
+    config = _chunk_config(tmp_path)
+    config.section("scanner")["pause_after_consecutive_errors"] = 5
+    db = Database(config.database_path)
+    db.initialize()
+    real_inspect = DriveScanner.inspect_entry
+
+    def failing(self, path, scan_root, *args, **kwargs):
+        record = real_inspect(self, path, scan_root, *args, **kwargs)
+        object.__setattr__(record, "read_error", "offline")
+        return record
+
+    monkeypatch.setattr(DriveScanner, "inspect_entry", failing)
+    items = list(
+        DriveScanner(db, config)._scan_directory_for_worker(
+            (root, "", False), root, frozenset(), frozenset()
+        )
+    )
+    kind, _overflow, error, truncated = items[-1]
+    assert (kind, error, truncated) == ("end", None, True)
+    assert sum(len(i[1]) for i in items[:-1]) == 5
+    db.close()

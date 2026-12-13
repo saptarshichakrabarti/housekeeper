@@ -34,6 +34,12 @@ class FileStatRecord:
     #: Hard-link count from ``stat``. > 1 is the filesystem's own assertion that this path shares
     #: storage with another, which is what makes inode-based identity reuse safe to trust.
     nlink: int | None = None
+    #: Whole-nanosecond modification and metadata-change times, captured at enumeration straight from
+    #: ``stat`` rather than reconstructed from the float seconds above. ``st_mtime * 1e9`` loses the
+    #: low digits of a nanosecond-resolution filesystem, so two genuinely distinct versions can look
+    #: identical; these preserve the exact value the kernel reported when the entry was seen.
+    modified_at_ns: int | None = None
+    metadata_changed_at_ns: int | None = None
     read_error: str | None = None
 
 

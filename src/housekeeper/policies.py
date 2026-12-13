@@ -477,14 +477,14 @@ def _build_facts(
     return facts
 
 
-_CLASSIFY_SELECT = """SELECT e.id,e.name,e.suffix,e.relative_path,e.scan_status,e.size_bytes,e.modified_at,e.parent_entry_id,
+_CLASSIFY_SELECT = """SELECT e.id,e.name,e.suffix,e.relative_path,e.scan_status,e.size_bytes,e.modified_at,e.parent_entry_id,e.nlink,
     g.canonical_entry_id,
-    (SELECT COUNT(*) FROM exact_duplicate_members m2 WHERE m2.group_id=g.id) AS group_size,
+    g.member_count AS group_size,
     EXISTS(SELECT 1 FROM entry_content_links l JOIN analysis_artifacts a ON a.content_object_id=l.content_object_id
            WHERE l.entry_id=e.id AND a.status IN ('ERROR','UNSUPPORTED')) AS analysis_failed
     FROM filesystem_entries e
     LEFT JOIN exact_duplicate_members m ON m.entry_id=e.id
-    LEFT JOIN exact_duplicate_groups g ON g.id=m.group_id
+    LEFT JOIN current_exact_duplicate_groups g ON g.id=m.group_id
     WHERE e.entry_type='file' AND e.id IN (%s)"""
 
 _CLASSIFY_INSERT = (
@@ -535,6 +535,14 @@ def classify_all_entries(
             for row in rows:
                 facts = _build_facts(row, protected_config, spec_dirs, lock_dirs, now, read_conn)
                 result = evaluate_all_rules(rules, facts, priority, default_policy)
+                if (row["nlink"] or 0) > 1 and result.classification.startswith("REVIEW_"):
+                    result = ClassificationResult(
+                        entry_id=int(row["id"]), classification=Classification.KEEP,
+                        confidence=1.0, primary_reason_code="HARD_LINK",
+                        reason_codes=["HARD_LINK"], rule_ids=["preserve-hard-links"],
+                        explanation="Other paths share this file. Staging a copy may use extra space.",
+                        canonical_entry_id=None, requires_manual_approval=False,
+                    )
                 counts[result.classification] = counts.get(result.classification, 0) + 1
                 batch.append(result.to_row())
             write_conn.executemany(_CLASSIFY_INSERT, batch)

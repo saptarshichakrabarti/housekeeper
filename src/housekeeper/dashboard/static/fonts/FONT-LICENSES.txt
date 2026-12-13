@@ -1,0 +1,2 @@
+Space Grotesk — Copyright (c) 2018 Florian Karsten (SIL Open Font License 1.1, https://scripts.sil.org/OFL)
+JetBrains Mono — Copyright (c) 2020 JetBrains s.r.o. (SIL Open Font License 1.1, https://scripts.sil.org/OFL)

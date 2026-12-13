@@ -22,11 +22,18 @@ CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS workspace_settings(setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS migration_progress(migration_version INTEGER PRIMARY KEY, cursor_value INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'PENDING', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, detail_json TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS scan_runs(id INTEGER PRIMARY KEY, source_root TEXT NOT NULL, source_root_fingerprint TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, completed_at TEXT, status TEXT NOT NULL, hostname TEXT, platform TEXT, python_version TEXT, config_hash TEXT, files_seen INTEGER DEFAULT 0, directories_seen INTEGER DEFAULT 0, symlinks_seen INTEGER DEFAULT 0, errors_seen INTEGER DEFAULT 0, bytes_seen INTEGER DEFAULT 0, last_checkpoint_at TEXT, frontier_json TEXT);
-CREATE TABLE IF NOT EXISTS filesystem_entries(id INTEGER PRIMARY KEY, scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id), parent_entry_id INTEGER REFERENCES filesystem_entries(id), source_root_id INTEGER REFERENCES source_roots(id), source_root TEXT NOT NULL, absolute_path TEXT NOT NULL, relative_path TEXT NOT NULL, name TEXT NOT NULL, suffix TEXT, entry_type TEXT NOT NULL, is_hidden INTEGER DEFAULT 0, is_symlink INTEGER DEFAULT 0, symlink_target TEXT, size_bytes INTEGER DEFAULT 0, device_id INTEGER, inode_or_file_id INTEGER, nlink INTEGER, mode INTEGER, owner TEXT, group_name TEXT, created_at REAL, modified_at REAL, metadata_changed_at REAL, accessed_at REAL, birth_time_available INTEGER DEFAULT 0, scan_status TEXT, read_error TEXT, first_seen_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(scan_run_id, relative_path));
+CREATE TABLE IF NOT EXISTS filesystem_entries(id INTEGER PRIMARY KEY, scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id), parent_entry_id INTEGER REFERENCES filesystem_entries(id), source_root_id INTEGER REFERENCES source_roots(id), source_root TEXT NOT NULL, absolute_path TEXT NOT NULL, relative_path TEXT NOT NULL, name TEXT NOT NULL, suffix TEXT, entry_type TEXT NOT NULL, is_hidden INTEGER DEFAULT 0, is_symlink INTEGER DEFAULT 0, symlink_target TEXT, size_bytes INTEGER DEFAULT 0, device_id INTEGER, inode_or_file_id INTEGER, nlink INTEGER, mode INTEGER, owner TEXT, group_name TEXT, created_at REAL, modified_at REAL, metadata_changed_at REAL, modified_at_ns INTEGER, metadata_changed_at_ns INTEGER, accessed_at REAL, birth_time_available INTEGER DEFAULT 0, scan_status TEXT, read_error TEXT, first_seen_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(scan_run_id, relative_path));
+CREATE TABLE IF NOT EXISTS scan_directory_work(scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id) ON DELETE CASCADE, relative_path TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL CHECK(state IN ('PENDING','LEASED','DONE','FAILED')), lease_owner TEXT, attempt INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(scan_run_id, relative_path)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_scan_directory_work_state ON scan_directory_work(scan_run_id, state);
 CREATE TABLE IF NOT EXISTS file_signatures(entry_id INTEGER PRIMARY KEY REFERENCES filesystem_entries(id) ON DELETE CASCADE, extension_mime TEXT, detected_mime TEXT, detected_type TEXT, signature_source TEXT, quick_hash TEXT, full_hash TEXT, hash_algorithm TEXT, hash_status TEXT, hash_error TEXT, full_hash_computed_at TEXT);
 CREATE TABLE IF NOT EXISTS classifications(entry_id INTEGER PRIMARY KEY REFERENCES filesystem_entries(id) ON DELETE CASCADE, classification TEXT NOT NULL, confidence REAL, primary_reason_code TEXT, reason_codes_json TEXT, rule_ids_json TEXT, explanation TEXT, canonical_entry_id INTEGER, requires_manual_approval INTEGER, classified_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS analysis_jobs(id INTEGER PRIMARY KEY, job_type TEXT, started_at TEXT DEFAULT CURRENT_TIMESTAMP, completed_at TEXT, status TEXT, processed_count INTEGER DEFAULT 0, error_count INTEGER DEFAULT 0, config_hash TEXT, error_summary TEXT);
 CREATE TABLE IF NOT EXISTS exact_duplicate_groups(id INTEGER PRIMARY KEY, content_object_id INTEGER REFERENCES content_objects(id), full_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL, member_count INTEGER NOT NULL, canonical_entry_id INTEGER, canonical_selection_reason TEXT, verified INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS duplicate_ranking_state(scope_key TEXT PRIMARY KEY, generation INTEGER NOT NULL, validity_key TEXT NOT NULL, built_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, total_groups INTEGER NOT NULL, total_redundant_bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS duplicate_ranking(scope_key TEXT NOT NULL, generation INTEGER NOT NULL, group_id INTEGER NOT NULL, full_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL, member_count INTEGER NOT NULL, physical INTEGER NOT NULL, unknown_identities INTEGER NOT NULL DEFAULT 0, redundant_bytes INTEGER NOT NULL, PRIMARY KEY(scope_key,generation,group_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_duplicate_ranking_order ON duplicate_ranking(scope_key,generation,redundant_bytes DESC,full_hash,group_id);
+CREATE TABLE IF NOT EXISTS file_samples(entry_id INTEGER NOT NULL REFERENCES filesystem_entries(id) ON DELETE CASCADE, scheme TEXT NOT NULL, algorithm TEXT NOT NULL, size_bytes INTEGER NOT NULL, mtime_ns INTEGER, ctime_ns INTEGER, device_id INTEGER, inode_or_file_id INTEGER, digest TEXT NOT NULL, sampled_bytes INTEGER NOT NULL, sampled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(entry_id,scheme,algorithm)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sample_eliminated(scope_key TEXT NOT NULL, entry_id INTEGER NOT NULL, PRIMARY KEY(scope_key,entry_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS exact_duplicate_members(group_id INTEGER REFERENCES exact_duplicate_groups(id) ON DELETE CASCADE, entry_id INTEGER REFERENCES filesystem_entries(id) ON DELETE CASCADE, is_canonical INTEGER, readable INTEGER, PRIMARY KEY(group_id,entry_id));
 CREATE TABLE IF NOT EXISTS directory_summaries(entry_id INTEGER PRIMARY KEY REFERENCES filesystem_entries(id) ON DELETE CASCADE, recursive_file_count INTEGER, recursive_directory_count INTEGER, recursive_size_bytes INTEGER, unique_full_hash_count INTEGER, duplicate_file_count INTEGER, extension_distribution_json TEXT, earliest_modified_at REAL, latest_modified_at REAL, content_signature TEXT);
 CREATE TABLE IF NOT EXISTS move_transactions(id INTEGER PRIMARY KEY, transaction_run_id TEXT, source_entry_id INTEGER, source_path TEXT, destination_path TEXT, expected_size INTEGER, expected_hash TEXT, expected_hash_algorithm TEXT, pre_move_hash TEXT, post_move_hash TEXT, status TEXT, started_at TEXT DEFAULT CURRENT_TIMESTAMP, completed_at TEXT, error TEXT, restored_at TEXT, restore_status TEXT);
@@ -66,6 +73,12 @@ CREATE TABLE IF NOT EXISTS similarity_signatures(id INTEGER PRIMARY KEY, content
 CREATE TABLE IF NOT EXISTS canonical_assignments(id INTEGER PRIMARY KEY, target_group_type TEXT NOT NULL, target_group_id INTEGER NOT NULL, canonical_role TEXT NOT NULL, entry_id INTEGER REFERENCES filesystem_entries(id), content_object_id INTEGER REFERENCES content_objects(id), score REAL, score_components_json TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL DEFAULT 'analyser', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, superseded_at TEXT, UNIQUE(target_group_type,target_group_id,canonical_role,entry_id));
 CREATE INDEX IF NOT EXISTS idx_content_rel_source ON content_relationships(source_type,source_id,relationship_type,status); CREATE INDEX IF NOT EXISTS idx_content_rel_target ON content_relationships(target_type,target_id,relationship_type,status); CREATE INDEX IF NOT EXISTS idx_content_rel_tier ON content_relationships(evidence_tier,status);
 CREATE INDEX IF NOT EXISTS idx_norm_artifact_hash ON normalized_content_artifacts(normalization_profile_id,normalized_hash); CREATE INDEX IF NOT EXISTS idx_sig_lookup ON similarity_signatures(signature_type,signature_version); CREATE INDEX IF NOT EXISTS idx_canonical_group ON canonical_assignments(target_group_type,target_group_id,canonical_role);
+-- FK-check indexes: both tables reference filesystem_entries(id) (canonical_entry_id / entry_id) with
+-- no ON DELETE action, so deleting an entry under foreign_keys=ON must prove neither table still
+-- points at it. Without an index on the referencing column each delete SCANs the whole table; a
+-- leading-column index turns that into a seek. entry_id is nullable in canonical_assignments, so that
+-- index is partial on IS NOT NULL to skip content-only (null entry) assignment rows.
+CREATE INDEX IF NOT EXISTS idx_canonical_overrides_entry ON canonical_overrides(canonical_entry_id); CREATE INDEX IF NOT EXISTS idx_canonical_assignments_entry ON canonical_assignments(entry_id) WHERE entry_id IS NOT NULL;
 -- Banded LSH index over the 64-bit image descriptor: 9 bands make bucket equality complete for
 -- Hamming radius 8 (see analysers/images.py). Derived from analysis_artifacts and rebuilt by
 -- anti-join, so it is safe to drop. No secondary index: the analyser reads the whole table in
@@ -499,6 +512,14 @@ class Database:
         # directory entry (a real fraction of a deep tree) and drops those rows from the index
         # entirely. Every consumer states entry_type='file', which is what keeps the planner using it.
         "CREATE INDEX IF NOT EXISTS idx_entries_size_file ON filesystem_entries(size_bytes) WHERE entry_type='file'",
+        # FK self-reference: parent_entry_id REFERENCES filesystem_entries(id). Deleting one entry
+        # with foreign_keys=ON forces SQLite to prove no surviving row still points at it as a parent.
+        # The only index leading with parent_entry_id would have been idx_entries_run_parent_name, but
+        # that leads with scan_run_id, so the FK check fell back to a full covering SCAN of it per
+        # deleted row — the dominant cost of snapshot prune. A parent-leading index turns that into a
+        # seek. Partial on IS NOT NULL: directory/root rows have a null parent, and leaf files never
+        # appear as a parent, so the index only needs the (minority of) rows that can match the check.
+        "CREATE INDEX IF NOT EXISTS idx_entries_parent ON filesystem_entries(parent_entry_id) WHERE parent_entry_id IS NOT NULL",
     )
     # Byte-for-byte duplicates of a UNIQUE constraint's automatic index, or a redundant prefix of
     # one of the composites above: pure write amplification and ~365 MB on a real inventory.
@@ -592,6 +613,8 @@ class Database:
                 "created_at": "REAL",
                 "modified_at": "REAL",
                 "metadata_changed_at": "REAL",
+                "modified_at_ns": "INTEGER",
+                "metadata_changed_at_ns": "INTEGER",
                 "accessed_at": "REAL",
                 "birth_time_available": "INTEGER DEFAULT 0",
                 "scan_status": "TEXT",
@@ -625,6 +648,16 @@ class Database:
                 "hash_error": "TEXT",
                 "full_hash_computed_at": "TEXT",
             },
+        )
+        # The sample cache gained a full freshness version (ctime plus device/inode) after it
+        # first shipped keyed on size and mtime alone. Old caches keep the narrower columns under
+        # CREATE TABLE IF NOT EXISTS; add the missing ones so a reused row is validated, not
+        # trusted on mtime. The columns are nullable, so a row written before the upgrade has
+        # NULL here and fails the version match in sample_elimination, forcing a fresh sample.
+        self._ensure_columns(
+            c,
+            "file_samples",
+            {"ctime_ns": "INTEGER", "device_id": "INTEGER", "inode_or_file_id": "INTEGER"},
         )
 
     @staticmethod
@@ -1031,17 +1064,23 @@ class Database:
         return deleted
 
     def backup(self, output: Path) -> Path:
-        """Create a consistent SQLite backup without modifying the source database."""
+        """Create a consistent SQLite backup without modifying the source database.
+
+        The source is opened read-only (``mode=ro``), so a backup — and the analytics snapshot
+        built on top of it — never creates, initializes or migrates the authoritative database. A
+        missing database raises a clean ``sqlite3.OperationalError`` rather than materialising an
+        empty file.
+        """
         output = Path(output)
         if output.exists():
             raise FileExistsError(f"refusing to overwrite database backup: {output}")
         output.parent.mkdir(parents=True, exist_ok=True)
-        source = self.connect()
-        target = sqlite3.connect(output)
-        try:
-            source.backup(target)
-        finally:
-            target.close()
+        with self.read_connection() as source:
+            target = sqlite3.connect(output)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
         return output
 
     def integrity_check(self) -> str:
@@ -1213,6 +1252,17 @@ class Database:
                 "analysis_artifacts": scalar("SELECT COUNT(*) FROM current_analysis_artifacts"),
                 "sources": scalar("SELECT COUNT(*) FROM source_roots"),
                 "duplicate_groups": scalar("SELECT COUNT(*) FROM current_exact_duplicate_groups"),
+                # Distinct physical copies implicated in duplication: one per inode across all
+                # current duplicate groups. Hard links sharing an inode count once, so this is the
+                # count of truly independent bytes-on-disk, not of paths. Pairs with duplicate_paths.
+                "independent_copies": scalar(
+                    "SELECT COALESCE(SUM(distinct_inode_count),0) FROM current_exact_duplicate_groups"
+                ),
+                # Total path memberships across those same groups (paths, not inodes). The gap
+                # between this and independent_copies is exactly the hard-link aliasing in the corpus.
+                "duplicate_paths": scalar(
+                    "SELECT COALESCE(SUM(member_count),0) FROM current_exact_duplicate_groups"
+                ),
             },
             "charts": charts,
             "classifications": {
@@ -1221,10 +1271,40 @@ class Database:
                     "SELECT classification,COUNT(*) FROM current_classifications GROUP BY classification"
                 )
             },
+            # Per-source pipeline evidence. entry_content_links has a one-row-per-entry primary key,
+            # so the LEFT JOIN cannot fan out and SUM(files) stays exact. The carried-forward test is
+            # an EXISTS over idx_changes_entry(entry_id,id) — an indexed point lookup per row, not a
+            # walk of change history. run_id is the single current run of the source (current_entries
+            # bakes one run per source fingerprint), surfaced so the dashboard can label the evidence.
             "sources": {
-                str(r[0]): {"files": int(r[1]), "bytes": int(r[2] or 0)}
+                str(r["source_root"]): {
+                    "files": int(r["files"]),
+                    "bytes": int(r["bytes"] or 0),
+                    # Bytes of files with no verified (hash_verified=1) content link yet — content
+                    # the pipeline has not proven. A file with no link at all counts here too.
+                    "unverified_bytes": int(r["unverified_bytes"] or 0),
+                    # Files whose verified content link was carried forward unchanged from a prior
+                    # scan (UNCHANGED this run AND already hash-verified). Pure scanner evidence: a
+                    # first scan has no UNCHANGED rows, so this is 0 — never an invented count.
+                    "reused_files": int(r["reused_files"] or 0),
+                    "run_id": int(r["run_id"]) if r["run_id"] is not None else None,
+                }
                 for r in c.execute(
-                    "SELECT source_root,COUNT(*),COALESCE(SUM(size_bytes),0) FROM current_entries WHERE entry_type='file' GROUP BY source_root"
+                    """SELECT e.source_root AS source_root,
+                              COUNT(*) AS files,
+                              COALESCE(SUM(e.size_bytes),0) AS bytes,
+                              COALESCE(SUM(CASE WHEN l.hash_verified=1 THEN 0
+                                                ELSE e.size_bytes END),0) AS unverified_bytes,
+                              COALESCE(SUM(CASE WHEN l.hash_verified=1 AND EXISTS(
+                                       SELECT 1 FROM scan_entry_changes ch
+                                       WHERE ch.entry_id=e.id AND ch.scan_run_id=e.scan_run_id
+                                         AND ch.change_status='UNCHANGED')
+                                   THEN 1 ELSE 0 END),0) AS reused_files,
+                              MAX(e.scan_run_id) AS run_id
+                       FROM current_entries e
+                       LEFT JOIN entry_content_links l ON l.entry_id=e.id
+                       WHERE e.entry_type='file'
+                       GROUP BY e.source_root"""
                 )
             },
             "content_kinds": {

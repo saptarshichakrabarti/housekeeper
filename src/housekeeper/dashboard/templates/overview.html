@@ -1,10 +1,93 @@
-<p>Local query and review surface. Database integrity: {{ model.integrity }}. File movement is CLI-only.</p>
+<p>Local <strong>query and review</strong> surface · Database integrity: <span class="hk-highlight hk-highlight--emerald">{{ model.integrity }}</span> · File movement is <strong>CLI-only</strong>.</p>
 <p class="overview-refresh{% if model.stale %} overview-refresh--stale{% endif %}">Summary {% if model.refreshed_at %}refreshed {{ model.refreshed_at | relativetime }}{% else %}not yet computed{% endif %}.{% if model.stale %} <span class="stale-badge">Out of date — a scan or analysis has finished since.</span>{% endif %}{% if can_refresh %}
 <button hx-post="/refresh" hx-target="main" hx-swap="innerHTML">Refresh now</button>{% endif %}</p>
+{% if journey %}
+<section class="card journey-card journey-card--{{ journey.tone }}" data-journey-state="{{ journey.state }}" aria-labelledby="journey-heading">
+  <div class="journey-header">
+    <div class="journey-copy">
+      <h2 id="journey-heading" class="journey-title">Workflow &amp; next step</h2>
+      <p class="journey-status">
+        <span class="hk-highlight hk-highlight--{{ journey.badge_tone }}">{{ journey.status_label }}</span>
+        <span>{{ journey.summary }}</span>
+      </p>
+    </div>
+    <div class="journey-actions">
+      {% if journey.primary_action %}
+        {% if journey.primary_action.kind == 'refresh' %}
+          <button type="button" class="journey-btn journey-btn--primary" hx-post="/refresh" hx-target="main" hx-swap="innerHTML">{{ journey.primary_action.label }}</button>
+        {% elif journey.primary_action.href %}
+          <a class="journey-btn journey-btn--primary" href="{{ journey.primary_action.href }}">{{ journey.primary_action.label }}</a>
+        {% endif %}
+      {% endif %}
+      {% for action in journey.secondary_actions %}
+        <a class="journey-btn" href="{{ action.href }}">{{ action.label }}</a>
+      {% endfor %}
+    </div>
+  </div>
+  {% if journey.cli_hint %}
+  <p class="journey-cli-note">{{ journey.cli_hint }}</p>
+  {% endif %}
+  <ol class="journey-steps journey-steps--desktop" aria-label="Housekeeper workflow steps">
+    {% for step in journey.steps %}
+    <li class="journey-step journey-step--{{ step.state }}"{% if step.state == 'current' %} aria-current="step"{% endif %}>
+      <span class="journey-step-num" aria-hidden="true">{{ loop.index }}</span>
+      <span class="journey-step-body">
+        {% if step.href %}
+        <a class="journey-step-label" href="{{ step.href }}">{{ step.label }}</a>
+        {% else %}
+        <span class="journey-step-label">{{ step.label }}</span>
+        {% endif %}
+        <span class="journey-step-note">{{ step.note }}</span>
+      </span>
+    </li>
+    {% endfor %}
+  </ol>
+  {% set ns = namespace(current_step=none, current_index=0) %}
+  {% for step in journey.steps %}
+    {% if step.state == 'current' and ns.current_step is none %}
+      {% set ns.current_step = step %}
+      {% set ns.current_index = loop.index %}
+    {% endif %}
+  {% endfor %}
+  <div class="journey-steps-compact">
+    {% if ns.current_step %}
+    <div class="journey-step journey-step--current">
+      <span class="journey-step-num" aria-hidden="true">{{ ns.current_index }}</span>
+      <span class="journey-step-body">
+        {% if ns.current_step.href %}
+        <a class="journey-step-label" href="{{ ns.current_step.href }}">{{ ns.current_step.label }}</a>
+        {% else %}
+        <span class="journey-step-label">{{ ns.current_step.label }}</span>
+        {% endif %}
+        <span class="journey-step-note">Step {{ ns.current_index }} of {{ journey.steps | length }} · {{ ns.current_step.note }}</span>
+      </span>
+    </div>
+    {% endif %}
+    <details class="journey-all-steps">
+      <summary class="journey-all-steps-toggle">All steps</summary>
+      <ol class="journey-steps journey-steps--mobile" aria-label="Housekeeper workflow steps">
+        {% for step in journey.steps %}
+        <li class="journey-step journey-step--{{ step.state }}"{% if step.state == 'current' %} aria-current="step"{% endif %}>
+          <span class="journey-step-num" aria-hidden="true">{{ loop.index }}</span>
+          <span class="journey-step-body">
+            {% if step.href %}
+            <a class="journey-step-label" href="{{ step.href }}">{{ step.label }}</a>
+            {% else %}
+            <span class="journey-step-label">{{ step.label }}</span>
+            {% endif %}
+            <span class="journey-step-note">{{ step.note }}</span>
+          </span>
+        </li>
+        {% endfor %}
+      </ol>
+    </details>
+  </div>
+</section>
+{% endif %}
 <a class="hero-card card card--ok" href="/duplicates">
   <strong>Reclaimable space</strong>
-  <b>{{ model.reclaimable_bytes | filesizeformat }}</b>
-  <span>Redundant duplicate copies, counting distinct inodes — hard links free nothing</span>
+  <b>{% if not model.has_completed_scan or not model.has_analysis %}Not yet estimated{% else %}{{ model.reclaimable_bytes | filesizeformat }}{% endif %}</b>
+  <span>Redundant duplicate copies, counting <strong>distinct inodes</strong> — hard links free nothing</span>
 </a>
 <div class="cards overview-metrics">
 {% for metric in model.metrics %}{% if metric.href %}<a class="card metric-card" href="{{ metric.href }}">{% else %}<section class="card">{% endif %}<strong>{{ metric.label }}</strong><b>{% if metric.kind == 'bytes' %}{{ metric.value | filesizeformat }}{% else %}{{ metric.value | thousands }}{% endif %}</b><span class="card-description">{{ metric.description }}</span>{% if metric.href %}<span class="card-link-hint">Explore <span aria-hidden="true">→</span></span></a>{% else %}</section>{% endif %}{% endfor %}
@@ -13,5 +96,5 @@
 {% for chart in model.charts %}
 {% set byte_index = chart.columns.index('bytes') if 'bytes' in chart.columns else -1 %}
 {% set max_bytes = chart.rows | map(attribute=byte_index) | map('int') | max if chart.rows and byte_index >= 0 else 0 %}
-<section><h2>{{ chart.title }}</h2><div class="table-scroll"><table><thead><tr>{% for column in chart.columns %}<th>{{ column }}</th>{% endfor %}</tr></thead><tbody>{% for row in chart.rows %}<tr>{% for value in row %}<td>{% set column = chart.columns[loop.index0] %}{% if column == 'bytes' %}{{ value | filesizeformat }}{% if chart.title in ['File types', 'Top-level directories'] and max_bytes %}<span class="bar" style="width: {{ ((value | int) / max_bytes * 100) | round(1) }}%" title="{{ value | int | thousands }} bytes"></span>{% endif %}{% elif column in ['files', 'count', 'files_seen', 'id'] %}{{ value | thousands }}{% elif column.endswith('_at') %}{{ value | relativetime }}{% else %}{{ value }}{% endif %}</td>{% endfor %}</tr>{% else %}<tr><td class="empty-state" colspan="99">No data yet{% if has_run_page %} — run a scan or analysis from the <a href="/control">Run page</a>{% endif %}.</td></tr>{% endfor %}</tbody></table></div></section>
+<section><h2>{{ chart.title }}</h2><div class="table-scroll"><table><thead><tr>{% for column in chart.columns %}<th>{{ column }}</th>{% endfor %}</tr></thead><tbody>{% for row in chart.rows %}<tr>{% for value in row %}<td>{% set column = chart.columns[loop.index0] %}{% if column == 'bytes' %}{{ value | filesizeformat }}{% if chart.title in ['File types', 'Top-level directories'] and max_bytes %}<span class="bar" style="width: {{ ((value | int) / max_bytes * 100) | round(1) }}%" title="{{ value | int | thousands }} bytes"></span>{% endif %}{% elif column in ['files', 'count', 'files_seen', 'id'] %}{{ value | thousands }}{% elif column.endswith('_at') %}{{ value | relativetime }}{% else %}{{ value }}{% endif %}</td>{% endfor %}</tr>{% else %}<tr><td class="empty-state" colspan="99">No data yet{% if has_run_page %} — run a scan or analysis from <a href="/control">Scan &amp; analyse</a>{% endif %}.</td></tr>{% endfor %}</tbody></table></div></section>
 {% endfor %}

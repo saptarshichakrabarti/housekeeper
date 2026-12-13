@@ -7,11 +7,12 @@ manifest-verified command.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from pathlib import Path
 
 from .analysers.scope import AnalyserScope
-from .config import config_fingerprint
+from .config import AppConfig, config_fingerprint
 from .jobs import create_job, tracked_job, update_job
 from .reuse import input_fingerprint, snapshot_token
 
@@ -68,6 +69,32 @@ def _changed_entry_count(database, scan_run_id: int | None) -> int | None:
     return int(row["changed"])
 
 
+def _reused_inventory_digest(digest: dict) -> dict:
+    """Rewrite a since-last-scan digest for a rescan that reused an unchanged inventory.
+
+    When the scanner proves the tree identical to the last run it generates no new run, so the
+    newest run's own ``scan_entry_changes`` describe what changed when *that* run was first taken,
+    not this rescan. Rendering them would report stale changes for a run that changed nothing, and
+    the delta against the run-before-that is equally stale. Replace the change buckets and deltas
+    with an explicit "nothing changed" view, keeping the run identity the digest already resolved.
+    """
+    reused = dict(digest)
+    if "identity" not in reused:
+        # No two comparable runs yet (e.g. reuse off a first baseline): the digest already states a
+        # reason rather than a diff, so there is nothing stale to scrub — just mark the reuse.
+        reused["reused_unchanged_inventory"] = True
+        return reused
+    reused["buckets"] = {}
+    reused["largest"] = {}
+    reused["deltas"] = {"reviewable_bytes": 0, "duplicate_groups": 0}
+    reused["reused_unchanged_inventory"] = True
+    reused["note"] = (
+        "The tree was unchanged since the last scan, so the previous inventory was reused and "
+        "nothing changed."
+    )
+    return reused
+
+
 def _previous_pipeline_completed(database, source_root: Path, pipeline_job: int) -> bool:
     """Did the last quickstart of this source finish cleanly?
 
@@ -82,6 +109,26 @@ def _previous_pipeline_completed(database, source_root: Path, pipeline_job: int)
         (pipeline_job, str(source_root)),
     )
     return bool(row and row["status"] == "COMPLETED")
+
+
+def _full_rescan_config(config: AppConfig) -> AppConfig:
+    """A copy of ``config`` with the scanner's inventory-reuse shortcuts switched off.
+
+    ``full=True`` means a full rescan: the scanner must write a fresh scan run rather than reuse a
+    prior run's inventory wholesale (``incremental.reuse_unchanged_inventory``) or narrow the walk to
+    the paths a change journal reports (``incremental.journal_enabled``). Both would skip generating
+    the new snapshot the rest of the pipeline is keyed to.
+
+    The caller's own ``config`` is never mutated — a deep copy is returned — and only these two
+    scan-shaping knobs change. ``incremental`` signature reuse (hash verification, backfill of
+    unchanged entries) is left on, so a full run still verifies hashes exactly as before rather than
+    blindly re-reading every byte.
+    """
+    data = copy.deepcopy(config.data)
+    incremental = data.setdefault("incremental", {})
+    incremental["reuse_unchanged_inventory"] = False
+    incremental["journal_enabled"] = False
+    return AppConfig(data, config.workspace)
 
 
 def _reusable_job(database, job_type: str, fingerprint: str) -> int | None:
@@ -290,9 +337,17 @@ def _run_pipeline(
 
     begin_stage(f"scanning {source_root} (read-only; nothing is ever moved)")
     # The scanner creates and completes its own durable SCAN job, so it is not wrapped in
-    # ``tracked_job`` (which would double-manage the lifecycle); it parents that job itself.
-    scanner = DriveScanner(database, config)
+    # ``tracked_job`` (which would double-manage the lifecycle); it parents that job itself. On a
+    # full run the scanner is given a config whose inventory-reuse shortcuts are off, so it writes a
+    # fresh scan run instead of reusing a prior one — without mutating the caller's config, and with
+    # incremental hash verification/backfill left intact.
+    scanner = DriveScanner(database, _full_rescan_config(config) if full else config)
     record("scan", scanner.scan(source_root, parent_job_id=pipeline_job))
+    # True only when the scanner proved the tree byte-for-metadata identical to the last run and
+    # reused it wholesale (``incremental.reuse_unchanged_inventory``): no new scan run was generated,
+    # so ``scanner.last_run_id`` points at that earlier run. A fresh scanner never has the attribute,
+    # hence the default — and a normal or resumed scan leaves it unset.
+    reused_unchanged_inventory = bool(getattr(scanner, "reused_unchanged_inventory", False))
     # Scope every analysis to the run just produced. The tool keeps scan history, so an unscoped
     # exact-duplicate pass would group a file with its own prior-scan snapshot and then classify the
     # current copy as a removable duplicate — marking unique, single-copy files REVIEW_SAFE on a
@@ -303,6 +358,22 @@ def _run_pipeline(
         if scan_run_id is not None
         else AnalyserScope.current(database)
     )
+    # A standalone search updates the inventory without running parsers. Its next
+    # scan may show zero changes even for files deep analysis has never seen.
+    # A verification pass can also replace a digest without a metadata change.
+    search = database.fetch_one(
+        """SELECT MAX(id) AS latest, MAX(CASE WHEN json_extract(scope_json,'$.verify')
+                  THEN id END) AS verified FROM jobs
+           WHERE job_type='FIND_DUPLICATES' AND json_extract(scope_json,'$.source_root')=?""",
+        (str(source_root.absolute()),),
+    )
+    intervening_search = False
+    if search and search["latest"]:
+        intervening_search = not database.fetch_one(
+            """SELECT 1 FROM jobs WHERE job_type='QUICKSTART' AND status='COMPLETED'
+               AND id>? AND id<? AND json_extract(scope_json,'$.source_root')=? LIMIT 1""",
+            (search["latest"], pipeline_job, str(source_root)),
+        )
     # Two separate decisions, because they rest on different evidence.
     #
     # *Stage reuse* only ever fires on a fingerprint hit, and a fingerprint is only recorded on a
@@ -317,10 +388,14 @@ def _run_pipeline(
     #
     # No "changed is small relative to inventory" threshold — a knob nobody could set
     # meaningfully. Narrowing is right whatever the ratio.
-    changed_entries = _changed_entry_count(database, scan_run_id)
+    # A reused-inventory rescan changed nothing by definition. ``scan_run_id`` here is the *earlier*
+    # reused run, whose ``scan_entry_changes`` record what changed when it was first taken — reading
+    # that would report those as this run's changes. Report zero actual changed entries instead.
+    changed_entries = 0 if reused_unchanged_inventory else _changed_entry_count(database, scan_run_id)
     reuse_enabled = (
         not full
         and changed_entries is not None
+        and not intervening_search
         and bool(config.section("incremental")["reuse_unchanged_stages"])
     )
     mode["incremental"] = reuse_enabled
@@ -329,6 +404,8 @@ def _run_pipeline(
     )
     if scan_run_id is not None:
         mode["token"] = snapshot_token(database, scan_run_id)
+        if search and search["verified"]:
+            mode["token"] += f"-verified-{search['verified']}"
     summary["mode"] = "incremental" if mode["incremental"] else "full"
     summary["changed_entries"] = changed_entries
     summary["changed_only"] = mode["changed_only"]
@@ -476,6 +553,8 @@ def _run_pipeline(
     from .reports.contexts import changes_digest
 
     summary["changes"] = changes_digest(database, config)
+    if reused_unchanged_inventory:
+        summary["changes"] = _reused_inventory_digest(summary["changes"])
     # Roll stage errors up onto the pipeline row so its terminal state is honest: the enclosing
     # tracked_job reads error_count and settles COMPLETED_WITH_ERRORS when any stage had errors.
     stage_errors = database.fetch_one(

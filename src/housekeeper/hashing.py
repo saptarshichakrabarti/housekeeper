@@ -448,6 +448,80 @@ def compute_identity(
     )
 
 
+#: Items per native ``identity_many`` request, and the request payload ceiling (path bytes plus
+#: framing). Start values from the performance brief, subject to measurement.
+IDENTITY_MANY_MAX_ITEMS = 128
+IDENTITY_MANY_MAX_PAYLOAD_BYTES = 1 << 20
+
+
+def native_identity_many_available() -> bool:
+    """Whether this thread's native backend negotiated ``identity_many`` at capability discovery."""
+    backend = _native_backend()
+    if backend is None:
+        return False
+    try:
+        return "identity_many" in backend.capabilities().get("operations", [])
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def compute_identity_many(
+    paths: list[Path],
+    algorithm: str,
+    block_size: int,
+    quick_chunk_bytes: int,
+    quick_samples: int,
+) -> list[tuple[HashResult, HashResult] | None]:
+    """Identity for many small files, one result per path in order; ``None`` means unreadable.
+
+    One native request carries the whole batch. Any item the native core did not answer with a
+    clean, stable result (a read error, an unstable file, a missing or mismatched id) is recomputed
+    through the single-file path, so the outcome for that file is exactly what it always was. If the
+    native request itself fails the whole batch is recomputed that way. Python-only runs take the
+    single-file path throughout.
+    """
+    results: list[tuple[HashResult, HashResult] | None] = [None] * len(paths)
+    pending = list(range(len(paths)))
+    backend = _native_backend()
+    if backend is not None and not counters.is_recording() and native_identity_many_available():
+        try:
+            reply = backend.identity_many(
+                [{"id": i, "path": str(path)} for i, path in enumerate(paths)],
+                algorithm,
+                block_size,
+                quick_chunk_bytes,
+                quick_samples,
+            )
+            answered: dict[int, dict] = {}
+            for item in reply.get("results", []):
+                if isinstance(item.get("id"), int) and 0 <= item["id"] < len(paths):
+                    answered.setdefault(item["id"], item)
+            pending = []
+            for index in range(len(paths)):
+                item = answered.get(index)
+                if item is None or item.get("status") != "ok" or not item.get("stable"):
+                    pending.append(index)
+                    continue
+                size = int(item.get("size_bytes", 0))
+                counters.count("full_hash_bytes", int(item.get("bytes_read", size)))
+                counters.count("source_bytes_read", int(item.get("bytes_read", size)))
+                results[index] = (
+                    HashResult(item.get("full_hash"), size, True, None),
+                    HashResult(item.get("quick_hash"), size, True, None),
+                )
+        except (OSError, RuntimeError, ValueError):
+            _disable_native_backend(backend)
+            pending = list(range(len(paths)))
+    for index in pending:
+        try:
+            results[index] = compute_identity(
+                paths[index], algorithm, block_size, quick_chunk_bytes, quick_samples
+            )
+        except OSError:
+            results[index] = None
+    return results
+
+
 def verify_file_against_manifest(
     path: Path, expected_size: int, expected_hash: str, algorithm: str
 ) -> HashResult:

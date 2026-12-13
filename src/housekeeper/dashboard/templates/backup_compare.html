@@ -1,13 +1,13 @@
 <p><a href="/backups">&larr; All backup relationships</a></p>
-<h2>{{ relationship.relationship_type }} &mdash; confidence {{ "%.3f" | format(relationship.confidence) }}</h2>
-<p>Measured facts about both directories, side by side. The relationship is a recommendation to
-review; nothing on this page moves or removes data.</p>
-<table>
+<h2>{{ relationship.relationship_type }} <span class="hk-highlight hk-highlight--cobalt">confidence {{ "%.3f" | format(relationship.confidence) }}</span></h2>
+<p>Measured facts about both directories, side by side. The relationship is a <strong>recommendation to
+review</strong>; nothing on this page moves or removes data.</p>
+<div class="table-scroll"><table>
   <thead>
     <tr><th>Fact</th><th>{{ left.name }}</th><th>{{ right.name }}</th></tr>
   </thead>
   <tbody>
-    <tr><td>Relative path</td><td>{{ left.relative_path }}</td><td>{{ right.relative_path }}</td></tr>
+    <tr><td>Relative path</td><td class="path">{{ left.relative_path }}</td><td class="path">{{ right.relative_path }}</td></tr>
     <tr><td>Files (recursive)</td><td>{{ left.recursive_file_count | thousands }}</td><td>{{ right.recursive_file_count | thousands }}</td></tr>
     <tr><td>Directories (recursive)</td><td>{{ left.recursive_directory_count | thousands }}</td><td>{{ right.recursive_directory_count | thousands }}</td></tr>
     <tr><td>Size (recursive)</td><td>{{ left.recursive_size_bytes | filesizeformat }}</td><td>{{ right.recursive_size_bytes | filesizeformat }}</td></tr>
@@ -16,12 +16,14 @@ review; nothing on this page moves or removes data.</p>
     <tr><td>Earliest modified</td><td>{{ left.earliest_modified_at | relativetime }}</td><td>{{ right.earliest_modified_at | relativetime }}</td></tr>
     <tr><td>Latest modified</td><td>{{ left.latest_modified_at | relativetime }}</td><td>{{ right.latest_modified_at | relativetime }}</td></tr>
   </tbody>
-</table>
-<h3>Relationship evidence</h3>
-<dl>
-  {% for key, value in evidence.items() %}
-  <dt>{{ key }}</dt><dd>{{ value }}</dd>
-  {% else %}
-  <dt>none recorded</dt><dd></dd>
-  {% endfor %}
-</dl>
+</table></div>
+<section class="card">
+  <h3>Relationship evidence</h3>
+  <dl>
+    {% for key, value in evidence.items() %}
+    <dt>{{ key }}</dt><dd>{{ value }}</dd>
+    {% else %}
+    <dt>none recorded</dt><dd></dd>
+    {% endfor %}
+  </dl>
+</section>

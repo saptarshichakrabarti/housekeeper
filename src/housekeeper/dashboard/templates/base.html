@@ -2,7 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <title>{{ title }}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Housekeeper — {{ title }}</title>
     <link rel="stylesheet" href="/static/app.css?v={{ app_css_version }}">
     <script defer src="/static/vendor/htmx.min.js"></script>
     <script defer src="/static/htmx-controls.js"></script>
@@ -11,17 +12,110 @@
     {{ scripts | safe }}
   </head>
   <body data-csrf-token="{{ csrf_token }}">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
     <header class="site-header">
-      <div class="header-title"><a href="/"{% if active_path == '' %} aria-current="page"{% endif %}>Housekeeper</a><h1>{{ title }}</h1></div>
-      <form class="global-search" action="/search" method="get" role="search">
-        <label class="sr-only" for="global-search">Search by path or name prefix</label>
-        <input id="global-search" name="q" type="search" placeholder="Search paths…" autocomplete="off" required>
-        <button type="submit">Search</button>
-      </form>
-      <nav aria-label="Dashboard">
-        {% for group in navigation %}<div class="nav-group"><span class="nav-heading">{{ group.label }}</span><div class="nav-links">{% for path, label in group['items'] %}<a href="/{{ path }}"{% if active_path == path %} aria-current="page"{% endif %}>{{ label }}</a>{% if not loop.last %}<span class="nav-separator" aria-hidden="true">·</span>{% endif %}{% endfor %}</div></div>{% endfor %}
+      <div class="header-title">
+        <a href="/">Housekeeper</a>
+        <h1>{{ title }}</h1>
+        {% if read_only %}<span class="read-only-pill" title="Read-only mode: browsing and inspecting only">Read-only</span>{% endif %}
+      </div>
+      <div class="header-controls">
+        <form class="global-search" action="/search" method="get" role="search">
+          <label class="sr-only" for="global-search">Search by path or name prefix</label>
+          <input id="global-search" name="q" type="search" placeholder="Search paths…" autocomplete="off" required>
+          <button type="submit">Search</button>
+        </form>
+        <button type="button" class="nav-drawer-toggle" aria-expanded="false" aria-controls="primary-nav" aria-label="Open navigation menu">Menu</button>
+      </div>
+      <div id="nav-backdrop" class="nav-backdrop" hidden></div>
+      <nav id="primary-nav" class="primary-nav" aria-label="Dashboard">
+        <div class="nav-drawer-head">
+          <strong>Navigation</strong>
+          <button type="button" class="nav-drawer-close" aria-label="Close navigation menu">Close ×</button>
+        </div>
+        <div class="nav-primary-list">
+          {% for item in nav_items %}
+            {% if item.kind == 'link' %}
+              <a class="nav-link{% if item.current %} is-active{% endif %}" href="{{ item.href }}"{% if item.current %} aria-current="page"{% endif %}>
+                <span>{{ item.label }}</span>
+                {% if item.badge %}
+                  <span class="nav-badge nav-badge--{{ item.badge.tone }}" title="{{ item.badge.title }}">
+                    {%- if item.badge.kind == 'bytes' %}{{ item.badge.value | filesizeformat }}{% else %}{{ item.badge.value | thousands }}{% endif -%}
+                  </span>
+                {% endif %}
+              </a>
+            {% else %}
+              <details class="nav-dropdown nav-dropdown--{{ item.align }}{% if item.active %} is-active-group{% endif %}" data-nav-dropdown="{{ item.id }}">
+                <summary class="nav-trigger{% if item.active %} is-active-group{% endif %}"{% if item.active %} data-active-group="true"{% endif %}>
+                  <span>{{ item.label }}</span>
+                  {% if item.badge %}
+                    <span class="nav-badge nav-badge--{{ item.badge.tone }}" title="{{ item.badge.title }}">
+                      {%- if item.badge.kind == 'bytes' %}{{ item.badge.value | filesizeformat }}{% else %}{{ item.badge.value | thousands }}{% endif -%}
+                    </span>
+                  {% endif %}
+                </summary>
+                <div class="nav-dropdown-panel{% if item.columns == 2 %} nav-dropdown-panel--grid{% endif %}">
+                  {% for sub in item['items'] %}
+                    <a class="nav-dropdown-link{% if sub.current %} is-active{% endif %}" href="{{ sub.href }}"{% if sub.current %} aria-current="page"{% endif %}>
+                      <span class="nav-dropdown-label">{{ sub.label }}</span>
+                      {% if sub.description %}<span class="nav-dropdown-desc">{{ sub.description }}</span>{% endif %}
+                    </a>
+                  {% endfor %}
+                  {% if item.advanced_items %}
+                    <details class="nav-advanced"{% if item.advanced_open %} open{% endif %}>
+                      <summary class="nav-advanced-toggle">{{ item.advanced_label }}</summary>
+                      <div class="nav-advanced-list">
+                        {% for sub in item.advanced_items %}
+                          <a class="nav-dropdown-link{% if sub.current %} is-active{% endif %}" href="{{ sub.href }}"{% if sub.current %} aria-current="page"{% endif %}>
+                            <span class="nav-dropdown-label">{{ sub.label }}</span>
+                            {% if sub.description %}<span class="nav-dropdown-desc">{{ sub.description }}</span>{% endif %}
+                          </a>
+                        {% endfor %}
+                      </div>
+                    </details>
+                  {% endif %}
+                  {% if item.section_items %}
+                    <div class="nav-section-divider">
+                      <span class="nav-section-label">{{ item.section_label }}</span>
+                      {% for sub in item.section_items %}
+                        <a class="nav-dropdown-link" href="{{ sub.href }}">
+                          <span class="nav-dropdown-label">{{ sub.label }}</span>
+                          {% if sub.description %}<span class="nav-dropdown-desc">{{ sub.description }}</span>{% endif %}
+                        </a>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                </div>
+              </details>
+            {% endif %}
+          {% endfor %}
+        </div>
+        {% if nav_cta %}
+          <div class="nav-actions">
+            <a class="nav-link nav-cta{% if nav_cta.current %} is-active{% endif %}" href="{{ nav_cta.href }}"{% if nav_cta.current %} aria-current="page"{% endif %}>{{ nav_cta.label }}</a>
+          </div>
+        {% endif %}
       </nav>
     </header>
-    <main>{{ body | safe }}</main>
+    <main id="main-content">
+      {% if breadcrumbs %}
+        <nav class="breadcrumb" aria-label="Breadcrumb">
+          <ol>
+            {% for label, href in breadcrumbs %}
+              <li>
+                {% if loop.last %}
+                  <span aria-current="page">{{ label }}</span>
+                {% elif href %}
+                  <a href="{{ href }}">{{ label }}</a>
+                {% else %}
+                  <span class="breadcrumb-group">{{ label }}</span>
+                {% endif %}
+              </li>
+            {% endfor %}
+          </ol>
+        </nav>
+      {% endif %}
+      {{ body | safe }}
+    </main>
   </body>
 </html>

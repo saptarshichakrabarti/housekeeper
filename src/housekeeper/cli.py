@@ -75,14 +75,121 @@ def _emit(value) -> None:
         print(value)
 
 
+def _resolve_complete_run(d, run_id):
+    """The run id to stream: a specific COMPLETE run, or the most recent one. Refuses partials.
+
+    Only a COMPLETE scan is a trustworthy inventory — a RUNNING or interrupted run is a partial
+    walk, so streaming it would present a half-built tree as the drive's contents.
+    """
+    if run_id is None:
+        row = d.fetch_one(
+            "SELECT id FROM scan_runs WHERE status='COMPLETE' ORDER BY id DESC LIMIT 1"
+        )
+        if row is None:
+            raise SystemExit("no COMPLETE scan run found; run a scan first")
+        return int(row["id"])
+    row = d.fetch_one("SELECT status FROM scan_runs WHERE id=?", (run_id,))
+    if row is None:
+        raise SystemExit(f"scan run {run_id} does not exist")
+    if row["status"] != "COMPLETE":
+        raise SystemExit(
+            f"scan run {run_id} is {row['status']}, not COMPLETE; refusing to stream a partial inventory"
+        )
+    return int(run_id)
+
+
+# Genuine captured nanoseconds, with the seconds fallback for inventories written before those
+# columns existed. These are the same expressions ``delta.live`` reads legacy rows through, so the
+# legacy stream here is byte-for-byte what the live reader falls back to — timestamps, zero-filled
+# sizes and physical ids all treated identically whichever backend answers.
+_INV_MTIME_NS = "COALESCE(modified_at_ns, CAST(ROUND(modified_at*1000000000.0) AS INTEGER), 0)"
+_INV_CTIME_NS = "COALESCE(metadata_changed_at_ns, CAST(ROUND(metadata_changed_at*1000000000.0) AS INTEGER), 0)"
+
+#: The one JSONL shape the ``inventory`` command emits, regardless of backend. The delta store speaks
+#: ``relative_path``/``inode_or_file_id``; the legacy table and this command speak ``path``/``file_id``.
+#: Mapping the delta names onto the canonical ones (and leaving every already-canonical key alone) is
+#: what makes a live generation and a legacy read produce identical stdout for the same run.
+_INV_KEY_ALIASES = {"relative_path": "path", "inode_or_file_id": "file_id"}
+
+
+def _canonical_entry(entry) -> dict:
+    """One inventory entry in the command's canonical key shape, whatever backend produced it."""
+    return {_INV_KEY_ALIASES.get(key, key): value for key, value in dict(entry).items()}
+
+
+def _legacy_inventory(d, run_id):
+    """Stream the run's entries from the legacy table, in path order, in the canonical shape.
+
+    Matches ``delta.live``'s own legacy fallback exactly — the empty root path is skipped, missing
+    physical ids and sizes are zero-filled, and directories are streamed just like files — so the
+    bytes emitted here are the same whether a run is read live, read legacy, or read from history.
+    """
+    for row in d.iter_rows(
+        "SELECT relative_path,entry_type,COALESCE(size_bytes,0) AS size_bytes,"
+        f"{_INV_MTIME_NS} AS mtime_ns,{_INV_CTIME_NS} AS ctime_ns,"
+        "COALESCE(device_id,-1) AS device_id,COALESCE(inode_or_file_id,-1) AS file_id,"
+        "COALESCE(nlink,1) AS nlink FROM filesystem_entries "
+        "WHERE scan_run_id=? AND relative_path<>'' ORDER BY relative_path",
+        (run_id,),
+    ):
+        yield {
+            "path": row["relative_path"],
+            "entry_type": row["entry_type"],
+            "size_bytes": int(row["size_bytes"]),
+            "mtime_ns": int(row["mtime_ns"]),
+            "ctime_ns": int(row["ctime_ns"]),
+            "device_id": int(row["device_id"]),
+            "file_id": int(row["file_id"]),
+            "nlink": int(row["nlink"]),
+        }
+
+
+def _iter_inventory(d, c, run_id, force_legacy):
+    """``(source_label, entries)``. The live reader when it offers a validated generation; legacy
+    otherwise.
+
+    The optional ``housekeeper.delta.live`` helper owns the live/delta store. It may be absent, the
+    feature may be off, or it may report no generation for this run; in every one of those cases the
+    legacy reader stays authoritative, which is the point of the shadow store being opt-in.
+    ``--force-legacy`` skips the live path entirely. Whichever backend answers, the caller runs each
+    entry through :func:`_canonical_entry`, so the delta store's ``relative_path``/``inode_or_file_id``
+    rows and the legacy ``path``/``file_id`` rows reach stdout as one identical shape.
+    """
+    if not force_legacy:
+        try:
+            from .delta.live import iter_live_entries, live_generation
+        except ImportError:
+            pass
+        else:
+            generation = live_generation(d, c, run_id)
+            if generation is not None:
+                return (
+                    f"live inventory (generation {generation})",
+                    iter_live_entries(d, c, run_id),
+                )
+    return "legacy inventory", _legacy_inventory(d, run_id)
+
+
+# Commands that are strictly read-only observers of an existing workspace. They must never create
+# the workspace, configure logging into it, or initialize/migrate the database: `analytics` reads a
+# consistent read-only snapshot of whatever inventory already exists, and `watch` only serves an
+# inotify daemon for a path on disk and never touches the workspace database at all.
+_READ_ONLY_COMMANDS = frozenset({"analytics", "watch"})
+
+
 def _ctx(args):
     c = load_config(
         Path(args.config) if args.config else None,
         Path(args.workspace) if args.workspace else None,
     )
+    read_only = getattr(args, "command", None) in _READ_ONLY_COMMANDS
+    d = Database(c.database_path)
+    if read_only:
+        # No workspace creation, no logging directory, no d.initialize(): a read-only command must
+        # leave the workspace exactly as it found it, including the case where it does not yet exist.
+        return c, d
     c.workspace.mkdir(parents=True, exist_ok=True)
     configure_logging(c.workspace / c.data["workspace"]["logs_dir"])
-    d = Database(c.database_path)
     if not (
         getattr(args, "command", None) == "database"
         and getattr(args, "database_command", None) == "migrate"
@@ -124,6 +231,31 @@ def build_parser():
         help="re-run every stage instead of reusing stages whose inputs are unchanged",
     )
     q.add_argument("--json", action="store_true", help="emit the run summary as JSON")
+    exact = sub.add_parser(
+        "find-duplicates", help="scan one drive and compare exact copies without deep analysis"
+    )
+    exact.add_argument("source_root", type=Path)
+    exact.add_argument("--verify", action="store_true", help="reread size candidates even when metadata matches")
+    exact.add_argument(
+        "--sample-elimination",
+        action="store_true",
+        help="experimental: skip the full read of large same-size files whose small samples all differ "
+        "(a sample only proves files differ; equality still needs a full hash). Ignored with --verify",
+    )
+    exact.add_argument("--no-reports", action="store_true", help="skip the HTML report")
+    exact.add_argument("--json", action="store_true", help="print the summary as JSON")
+    exact.add_argument(
+        "--progressive",
+        action="store_true",
+        help="emit provisional verified-duplicate progress as JSONL on stderr while hashing "
+        "(informational only; never authorises a move or decision). stdout is unchanged",
+    )
+    w = sub.add_parser(
+        "watch",
+        help="run a foreground change-watch daemon for ROOT so other runs share its inotify coverage "
+        "(Linux; press Ctrl-C to stop; nothing is installed or backgrounded)",
+    )
+    w.add_argument("root")
     s = sub.add_parser("scan")
     s.add_argument("source_root")
     s.add_argument("--no-resume", action="store_true")
@@ -131,6 +263,21 @@ def build_parser():
     s.add_argument("--force-rehash", action="store_true")
     sub.add_parser("scan-status")
     sub.add_parser("stats")
+    inv = sub.add_parser(
+        "inventory",
+        help="stream the current inventory of a COMPLETE scan as JSONL, one entry per line (read-only)",
+    )
+    inv.add_argument(
+        "run_id",
+        type=int,
+        nargs="?",
+        help="scan run id to stream (default: the most recent COMPLETE run)",
+    )
+    inv.add_argument(
+        "--force-legacy",
+        action="store_true",
+        help="read the legacy filesystem_entries table directly, bypassing the live inventory reader",
+    )
     diff = sub.add_parser("diff")
     diff.add_argument("scan_a", type=int)
     diff.add_argument("scan_b", type=int)
@@ -438,6 +585,37 @@ def build_parser():
     )
     profile = sub.add_parser("profile")
     profile.add_argument("job_id", type=int)
+    from .reports.duckdb_analytics import REPORT_NAMES
+
+    analytics = sub.add_parser(
+        "analytics",
+        help="optional DuckDB analytical reports over a read-only snapshot of the current inventory "
+        "(opt-in; falls back to the SQLite reference engine when DuckDB is absent). Never moves data",
+    )
+    analytics.add_argument("report", choices=list(REPORT_NAMES))
+    analytics.add_argument(
+        "--engine",
+        choices=["auto", "duckdb", "sqlite"],
+        default="auto",
+        help="auto uses DuckDB if installed, otherwise the SQLite reference; "
+        "duckdb requires it; sqlite forces the reference engine",
+    )
+    analytics.add_argument("--under", help="restrict to paths under this directory")
+    analytics.add_argument("--source", type=int, help="restrict to one source root id")
+    analytics.add_argument(
+        "--scan-run", type=int, help="one specific COMPLETE scan run (default: current inventory)"
+    )
+    analytics.add_argument("--extension", action="append", default=[])
+    analytics.add_argument("--size-min", type=int)
+    analytics.add_argument("--size-max", type=int)
+    analytics.add_argument("--older-than")
+    analytics.add_argument("--newer-than")
+    analytics.add_argument(
+        "--limit", type=int, default=50, help="row cap for ranked reports (default: 50)"
+    )
+    analytics.add_argument("--memory-limit", default="1GB", help="DuckDB memory ceiling")
+    analytics.add_argument("--threads", type=int, default=4, help="DuckDB worker ceiling")
+    analytics.add_argument("--json", action="store_true", help="emit the result as JSON")
     acceleration = sub.add_parser("acceleration")
     acceleration_sub = acceleration.add_subparsers(dest="acceleration_command", required=True)
     acceleration_sub.add_parser("capabilities")
@@ -478,6 +656,50 @@ def _dispatch(args, c, d) -> int:
     if cmd == "init-workspace":
         print(f"Workspace ready: {c.workspace}")
         return 0
+    if cmd == "find-duplicates":
+        import json
+
+        from .analysers.exact_duplicates import find_duplicates
+        from .progress_line import ProgressReporter
+        from .reports.formatting import human_size
+
+        if args.sample_elimination:
+            c.section("hashing")["sample_elimination"]["enabled"] = True
+        # With --progressive the provisional JSONL is the stderr progress channel, so the repainting
+        # human status line is suppressed to keep that stream parseable one object per line.
+        with ProgressReporter(
+            c.database_path, quiet=args.quiet or args.json or args.progressive
+        ):
+            summary = find_duplicates(
+                d,
+                c,
+                args.source_root,
+                report=not args.no_reports,
+                verify=args.verify,
+                progressive=args.progressive,
+            )
+        if args.json:
+            print(json.dumps(summary, indent=2, sort_keys=True))
+        else:
+            print(f"{summary['files']:,} files scanned in {summary['source_root']}")
+            print(f"{summary['files_hashed']:,} files hashed ({human_size(summary['bytes_hashed'])})")
+            print(f"{summary['duplicate_groups']:,} exact groups, "
+                  f"{human_size(summary['redundant_bytes'])} estimated redundant content")
+            sampling = summary.get("sampling")
+            if sampling and sampling.get("enabled"):
+                print(
+                    f"Sampling read {human_size(sampling['sampled_bytes'])} across "
+                    f"{sampling['files_sampled']:,} files and spared {sampling['files_eliminated']:,} "
+                    f"full reads ({human_size(sampling['bytes_not_read'])})."
+                )
+            if not args.verify:
+                print("Unchanged files can reuse previous hashes. Use --verify to reread candidates.")
+            print("No files moved. Duplicate size is not guaranteed free space.")
+            if summary.get("report"):
+                print(f"Report: {summary['report']}")
+            if summary["errors"]:
+                print(f"Partial results due to {summary['errors']} scan or hash errors.")
+        return 2 if summary["errors"] else 0
     if cmd == "quickstart":
         import json as _json
 
@@ -540,6 +762,10 @@ def _dispatch(args, c, d) -> int:
         for step in next_steps(c):
             print(f"  - {step}")
         return 0
+    if cmd == "watch":
+        from .delta.watch import serve
+
+        return serve(args.root)
     if cmd == "scan":
         from .progress_line import ProgressReporter
 
@@ -910,20 +1136,27 @@ def _dispatch(args, c, d) -> int:
             ),
         )
         print(tx)
+        failed = d.fetch_one(
+            "SELECT COUNT(*) n FROM move_transactions WHERE transaction_run_id=? AND error IS NOT NULL",
+            (tx.stem,),
+        )["n"]
+        if failed:
+            print(f"{failed} transfers need attention. See {tx} for details.", file=sys.stderr)
+            return 2
         return 0
     if cmd == "restore":
-        print(
-            _run_job(
-                d,
-                c,
-                "RESTORE",
-                {"transaction": args.transaction_manifest, "dry_run": args.dry_run},
-                lambda _job: restore_transaction(
-                    Path(args.transaction_manifest), args.dry_run, args.yes
-                ),
-            )
+        results = _run_job(
+            d,
+            c,
+            "RESTORE",
+            {"transaction": args.transaction_manifest, "dry_run": args.dry_run},
+            lambda _job: restore_transaction(
+                Path(args.transaction_manifest), args.dry_run, args.yes, database=d
+            ),
         )
-        return 0
+        print(results)
+        ok = {"RESTORED", "ALREADY_SATISFIED", "DRY_RUN"}
+        return 2 if any(r["restore_status"] not in ok or r.get("restore_warning") for r in results) else 0
     if cmd == "scan-status":
         _emit(
             d.fetch_all(
@@ -937,6 +1170,19 @@ def _dispatch(args, c, d) -> int:
                 "SELECT entry_type,COUNT(*) n,COALESCE(SUM(size_bytes),0) bytes FROM filesystem_entries GROUP BY entry_type ORDER BY entry_type"
             )
         )
+        return 0
+    if cmd == "inventory":
+        import json as _json
+
+        run_id = _resolve_complete_run(d, args.run_id)
+        label, entries = _iter_inventory(d, c, run_id, args.force_legacy)
+        # stdout stays pure JSONL for piping; the chosen source and the count go to stderr.
+        print(f"streaming {label} for scan run {run_id}", file=sys.stderr)
+        count = 0
+        for entry in entries:
+            print(_json.dumps(_canonical_entry(entry), sort_keys=True))
+            count += 1
+        print(f"{count} entries streamed", file=sys.stderr)
         return 0
     if cmd == "changes":
         import json as _json
@@ -1375,6 +1621,94 @@ def _dispatch(args, c, d) -> int:
         return 0
     if cmd == "profile":
         _emit(d.fetch_one("SELECT * FROM jobs WHERE id=?", (args.job_id,)))
+        return 0
+    if cmd == "analytics":
+        import json
+
+        from .analysers.scope import AnalyserScope, current_inventory_runs
+        from .reports.duckdb_analytics import run_analytics
+
+        # Everything analytics reads goes through a read-only connection (``mode=ro``): resolving the
+        # current inventory and the snapshot backup alike. A missing or never-initialized database
+        # surfaces as a clean error here instead of being silently created on first access — and
+        # before any stdout is written, so ``--json`` either prints a complete object or nothing.
+        if not d.path.exists():
+            raise SystemExit(
+                f"no workspace database at {d.path}; run a scan first (analytics is read-only "
+                "and never creates one)"
+            )
+        reader = d.reader()
+        extensions = frozenset(
+            value if value.startswith(".") else f".{value}" for value in args.extension
+        )
+        scope = AnalyserScope(
+            scan_run_ids=(
+                frozenset({int(args.scan_run)})
+                if args.scan_run is not None
+                else current_inventory_runs(reader)
+            ),
+            under=args.under,
+            source_id=args.source,
+            extensions=extensions,
+            size_min=args.size_min,
+            size_max=args.size_max,
+            older_than=args.older_than,
+            newer_than=args.newer_than,
+        )
+        result = run_analytics(
+            d,
+            scope,
+            args.report,
+            engine=args.engine,
+            limit=args.limit,
+            threads=args.threads,
+            memory_limit=args.memory_limit,
+            require_complete=True,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "report": result.report,
+                        "engine": result.engine,
+                        "scope_runs": result.scope_runs,
+                        "prep_seconds": round(result.prep_seconds, 4),
+                        "query_seconds": round(result.query_seconds, 4),
+                        "row_limit": result.row_limit,
+                        "fallback_reason": result.fallback_reason,
+                        "rows": result.rows,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 0
+        if result.fallback_reason:
+            print(f"note: {result.fallback_reason}", file=sys.stderr)
+        print(
+            f"report '{result.report}' via {result.engine} over runs "
+            f"{result.scope_runs or '(empty current inventory)'}"
+        )
+        print(
+            f"prep {result.prep_seconds * 1000:.1f} ms, "
+            f"query {result.query_seconds * 1000:.1f} ms"
+        )
+        if not result.rows:
+            print("  ".join(result.columns))
+            print("(no rows)")
+            return 0
+        columns = result.columns
+        rendered = [
+            {col: ("" if row[col] is None else str(row[col])) for col in columns}
+            for row in result.rows
+        ]
+        widths = {
+            col: min(max(len(col), *(len(item[col]) for item in rendered)), 60) for col in columns
+        }
+        print("  ".join(col.ljust(widths[col]) for col in columns))
+        print("  ".join("-" * widths[col] for col in columns))
+        for item in rendered:
+            print("  ".join(item[col][: widths[col]].ljust(widths[col]) for col in columns))
         return 0
     if cmd == "acceleration":
         from .acceleration.capability_detection import detect_backend

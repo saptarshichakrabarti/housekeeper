@@ -19,8 +19,7 @@ from ..path_utils import descendant_path_range
 class AnalyserScope:
     under: str | None = None
     source_id: int | None = None
-    #: Which scan snapshots are in scope. Empty means every scan ever recorded — correct only for
-    #: genuinely historical questions, which is why it is never the default at a call site.
+    #: An empty current inventory must never expose an interrupted first scan.
     scan_run_ids: frozenset[int] = frozenset()
     detected_mime: str | None = None
     extensions: frozenset[str] = frozenset()
@@ -32,6 +31,7 @@ class AnalyserScope:
     only_unique: bool = False
     only_duplicate_candidates: bool = False
     content_object_ids: frozenset[int] = frozenset()
+    include_history: bool = False
 
     @classmethod
     def current(cls, database, **overrides) -> AnalyserScope:
@@ -46,7 +46,11 @@ class AnalyserScope:
     @classmethod
     def all_history(cls, **overrides) -> AnalyserScope:
         """Every snapshot ever recorded. Deliberately verbose: this is rarely what you want."""
-        return cls(**overrides)
+        return cls(include_history=True, **overrides)
+
+    @property
+    def single_run_id(self) -> int | None:
+        return next(iter(self.scan_run_ids)) if len(self.scan_run_ids) == 1 else None
 
     def entry_query(self, entry_type: str = "file") -> tuple[str, tuple[object, ...]]:
         """The WHERE body shared by every scoped query, over aliases ``e``/``l``/``s``/``c``."""
@@ -62,6 +66,8 @@ class AnalyserScope:
             else:
                 clauses.append("e.scan_run_id IN (" + ",".join("?" for _ in runs) + ")")
                 params.extend(runs)
+        elif not self.include_history:
+            clauses.append("0")
         if self.source_id is not None:
             clauses.append("e.source_root_id=?")
             params.append(self.source_id)
@@ -100,15 +106,33 @@ class AnalyserScope:
             # into a one-row-per-id table the planner materialises once.
             clauses.append("l.content_object_id IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(sorted(self.content_object_ids)))
-        if self.only_unique:
+        if self.only_unique or self.only_duplicate_candidates:
+            # One other verified occurrence is sufficient. Stop at the first one,
+            # even for a content object with thousands of identical copies.
+            runs = sorted(self.scan_run_ids)
+            limit = ""
+            if runs:
+                limit = " AND peer.scan_run_id IN (" + ",".join("?" for _ in runs) + ")"
+                params.extend(runs)
+            clauses.append("l.link_status='VERIFIED' AND l.hash_verified=1 AND l.size_verified=1")
+            negate = "NOT " if self.only_unique else ""
             clauses.append(
-                "(SELECT COUNT(*) FROM entry_content_links same WHERE same.content_object_id=l.content_object_id AND same.link_status='VERIFIED')=1"
-            )
-        if self.only_duplicate_candidates:
-            clauses.append(
-                "(SELECT COUNT(*) FROM entry_content_links same WHERE same.content_object_id=l.content_object_id AND same.link_status='VERIFIED')>=2"
+                f"{negate}EXISTS(SELECT 1 FROM entry_content_links other "
+                "JOIN filesystem_entries peer ON peer.id=other.entry_id "
+                "WHERE other.content_object_id=l.content_object_id AND other.entry_id<>e.id "
+                "AND other.link_status='VERIFIED' AND other.hash_verified=1 AND other.size_verified=1"
+                + limit + ")"
             )
         return " AND ".join(clauses), tuple(params)
+
+    def evidence_joins(self) -> str:
+        """Extra joins when a query already binds entry e and content link l."""
+        joins = []
+        if self.detected_mime:
+            joins.append("LEFT JOIN file_signatures s ON s.entry_id=e.id")
+        if self.classification:
+            joins.append("LEFT JOIN classifications c ON c.entry_id=e.id")
+        return " ".join(joins)
 
     _JOINS = (
         "LEFT JOIN entry_content_links l ON l.entry_id=e.id "

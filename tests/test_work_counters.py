@@ -82,7 +82,9 @@ def test_unchanged_rescan_does_a_small_constant_of_sql_per_entry(rescan_counts):
     first, second = rescan_counts
     per_entry = second["sql_statements"] / second["entries_enumerated"]
     assert per_entry < 2.0, f"{per_entry:.2f} statements per entry on an unchanged rescan"
-    assert second["sql_statements"] < first["sql_statements"] * 0.25
+    # The first run's identity writes are now set-based (PR 2), so it is leaner still and the old
+    # one-quarter ratio overstated what a rescan must beat; the per-entry bound above is the contract.
+    assert second["sql_statements"] < first["sql_statements"] * 0.5
 
 
 def test_commits_are_per_batch_not_per_entry(rescan_counts):

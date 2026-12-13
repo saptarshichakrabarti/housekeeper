@@ -146,3 +146,45 @@ def test_scattered_errors_do_not_trip_the_breaker(config, database, tmp_path, mo
     assert result["files"] == 30
     run = database.fetch_one("SELECT status FROM scan_runs ORDER BY id DESC LIMIT 1")
     assert run["status"] == "COMPLETE"
+
+
+def test_unreadable_subtree_does_not_infer_deletions(config, database, tmp_path, monkeypatch):
+    """A subtree that goes unreadable on a rescan must not look like a mass deletion.
+
+    The run still completes (the readable parts are current), but the previous coverage under the
+    failed directory is preserved: its files are never marked MISSING, so nothing downstream can
+    retire or 'reclaim' files that are merely offline or permission-denied this run."""
+    root = tmp_path / "src"
+    (root / "keep").mkdir(parents=True)
+    (root / "offline").mkdir()
+    (root / "keep" / "a.txt").write_text("a")
+    (root / "offline" / "b.txt").write_text("b")
+    (root / "offline" / "c.txt").write_text("c")
+    DriveScanner(database, config).scan(root, incremental=False)
+
+    real = DriveScanner._read_directory
+
+    def fail_offline(directory, sort_limit):
+        if directory.name == "offline":
+            raise PermissionError("subtree offline")
+        return real(directory, sort_limit)
+
+    monkeypatch.setattr(DriveScanner, "_read_directory", staticmethod(fail_offline))
+    DriveScanner(database, config).scan(root)  # incremental rescan; completes despite the failed dir
+
+    run = database.fetch_one("SELECT id,status FROM scan_runs ORDER BY id DESC LIMIT 1")
+    assert run["status"] == "COMPLETE"
+    missing = {
+        r["relative_path"]
+        for r in database.fetch_all(
+            "SELECT relative_path FROM scan_entry_changes WHERE scan_run_id=? AND change_status='MISSING'",
+            (run["id"],),
+        )
+    }
+    assert "offline/b.txt" not in missing, "an unreadable subtree's files must not be inferred deleted"
+    assert "offline/c.txt" not in missing
+    # The failed directory is on record as the reason coverage is incomplete.
+    assert database.fetch_one(
+        "SELECT COUNT(*) n FROM scan_directory_work WHERE scan_run_id=? AND state='FAILED' AND relative_path='offline'",
+        (run["id"],),
+    )["n"] == 1

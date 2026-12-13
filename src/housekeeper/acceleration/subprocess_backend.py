@@ -71,7 +71,13 @@ class SubprocessBackend:
         if reader is not None:
             reader.shutdown(wait=False, cancel_futures=True)
 
-    def _request(self, operation: str, arguments: dict) -> dict[str, Any]:
+    def is_alive(self) -> bool:
+        """Whether the backend process is running — distinct from a per-request filesystem error."""
+        return self._process is not None and self._process.poll() is None
+
+    def _request(
+        self, operation: str, arguments: dict, raise_on_error: bool = True
+    ) -> dict[str, Any]:
         request_id = str(uuid.uuid4())
         payload = json.dumps(
             {
@@ -114,7 +120,7 @@ class SubprocessBackend:
                 # Out of step with the protocol — the safe move is a fresh process, not a guess.
                 self._kill()
                 raise RuntimeError("acceleration backend replied out of order")
-            if response.get("status") != "ok":
+            if raise_on_error and response.get("status") != "ok":
                 raise RuntimeError(response.get("error", "acceleration operation failed"))
             return response
 
@@ -162,6 +168,26 @@ class SubprocessBackend:
             },
         )
 
+    def identity_many(
+        self,
+        items: list[dict],
+        algorithm: str = "blake3",
+        block_size: int = 8_388_608,
+        quick_chunk_size: int = 1_048_576,
+        middle_samples: int = 2,
+    ):
+        """Hash many (typically small) files in one request; replies are tagged with each item's id."""
+        return self._request(
+            "identity_many",
+            {
+                "items": items,
+                "algorithm": algorithm,
+                "block_size": block_size,
+                "quick_chunk_size": quick_chunk_size,
+                "middle_samples": middle_samples,
+            },
+        )
+
     def chunk_file(
         self,
         path: str,
@@ -183,3 +209,25 @@ class SubprocessBackend:
 
     def request(self, operation: str, arguments: dict):
         return self._request(operation, arguments)
+
+    def request_raw(self, operation: str, arguments: dict) -> dict[str, Any]:
+        """Like :meth:`request`, but return the reply even when ``status != 'ok'``.
+
+        A readdir stream must tell a recoverable filesystem error on one directory (reported in the
+        reply body, which the caller turns into the same ``OSError`` ``os.scandir`` would raise)
+        apart from a transport failure that kills the process (still raised here). ``request``
+        collapses both into ``RuntimeError``; this keeps them apart.
+        """
+        return self._request(operation, arguments, raise_on_error=False)
+
+    def readdir_open(self, path: str) -> dict[str, Any]:
+        """Open a streamed directory enumeration, returning ``{"handle": ...}`` or a status error."""
+        return self.request_raw("readdir_open", {"path": path})
+
+    def readdir_next(self, handle: str, chunk_size: int = 1024) -> dict[str, Any]:
+        """Read up to ``chunk_size`` entry names (hex-encoded raw bytes) from an open handle."""
+        return self.request_raw("readdir_next", {"handle": handle, "chunk_size": chunk_size})
+
+    def readdir_close(self, handle: str) -> dict[str, Any]:
+        """Release a directory handle. Idempotent — a finished or unknown handle is an ok no-op."""
+        return self.request_raw("readdir_close", {"handle": handle})

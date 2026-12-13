@@ -20,8 +20,7 @@
   const tokens = () => {
     const css = getComputedStyle(document.documentElement);
     const read = (name, fallback) => (css.getPropertyValue(name) || '').trim() || fallback;
-    const dark = ['dark', 'hybrid-dark', 'hybrid-solar'].includes(
-      document.documentElement.getAttribute('data-theme'));
+    const dark = document.documentElement.getAttribute('data-theme') === 'dark';
     return {
       bg: read('--hk-graph-bg', dark ? '#16161d' : '#fcfcfb'),
       ink: read('--hk-graph-ink', dark ? '#e8e8f0' : '#1c1c22'),

@@ -1,14 +1,14 @@
 <p><a href="/images">&larr; All image groups</a></p>
-<h2>Image similarity group {{ group.id }}</h2>
+<h2>Image similarity group <span class="hk-highlight hk-highlight--cobalt">{{ group.id }}</span></h2>
 <p>Perceptually similar images (hash prefix <code>{{ group.group_key }}</code>). Similarity is a
-review signal only; members are distinct content objects, never merged automatically.</p>
+<strong>review signal only</strong>; members are distinct content objects, never merged automatically.</p>
 {% if has_contact_sheet %}
-<p><img src="/contact-sheets/{{ group.id }}.jpg" alt="Contact sheet for image group {{ group.id }}" style="max-width:100%"></p>
+<section class="card"><img src="/contact-sheets/{{ group.id }}.jpg" alt="Contact sheet for image group {{ group.id }}" style="max-width:100%;border-radius:8px"></section>
 {% else %}
-<p>No contact sheet rendered yet. Run <code>housekeeper analyse contact-sheets</code> to generate
-one from the stored thumbnails.</p>
+<section class="card"><p>No contact sheet rendered yet. Run <code>housekeeper analyse contact-sheets</code> to generate
+one from the stored thumbnails.</p></section>
 {% endif %}
-<table>
+<div class="table-scroll"><table>
   <thead>
     <tr><th>Content object</th><th>Representative path</th><th>Format</th><th>Width</th><th>Height</th></tr>
   </thead>
@@ -16,11 +16,11 @@ one from the stored thumbnails.</p>
     {% for member in members %}
     <tr>
       <td>{{ member.content_object_id | thousands }}</td>
-      <td>{{ member.relative_path }}</td>
+      <td class="path">{{ member.relative_path }}</td>
       <td>{{ member.format }}</td>
       <td>{{ member.width | thousands }}</td>
       <td>{{ member.height | thousands }}</td>
     </tr>
     {% endfor %}
   </tbody>
-</table>
+</table></div>

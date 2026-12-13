@@ -271,6 +271,24 @@ def test_a_tiny_sample_is_not_recorded_as_a_measurement(config, database, tmp_pa
     root.mkdir()
     (root / "a.txt").write_text("hello", encoding="utf-8")
     DriveScanner(database, config).scan(root, incremental=False)
-    record_identity_throughput(database, 4096, 0.001)
+    run_id = database.fetch_one("SELECT id FROM scan_runs")["id"]
+    record_identity_throughput(database, 4096, 0.001, run_id)
     database.connect().commit()
     assert database.observed_hash_throughput(build_source_root_fingerprint(root)) is None
+
+
+def test_throughput_only_updates_the_measured_drive(config, database, tmp_path):
+    from housekeeper.core.identity import record_identity_throughput
+    from housekeeper.scanner import DriveScanner, build_source_root_fingerprint
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root in (first, second):
+        root.mkdir()
+        DriveScanner(database, config).scan(root)
+    run = database.fetch_one("SELECT MIN(id) id FROM scan_runs")["id"]
+    record_identity_throughput(database, 100_000_000, 2, run)
+    record_identity_throughput(database, 300_000_000, 1, None)
+    database.connect().commit()
+    DriveScanner(database, config).scan(first)
+    assert database.observed_hash_throughput(build_source_root_fingerprint(first)) == 50_000_000
+    assert database.observed_hash_throughput(build_source_root_fingerprint(second)) is None

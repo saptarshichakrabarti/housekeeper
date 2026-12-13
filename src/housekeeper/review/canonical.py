@@ -6,10 +6,10 @@ from .decisions import record_decision
 
 def override_canonical(database: Database, session_id: int, group_id: int, entry_id: int) -> None:
     group = database.fetch_one(
-        "SELECT member_count FROM exact_duplicate_groups WHERE id=?", (group_id,)
+        "SELECT member_count,content_object_id FROM current_exact_duplicate_groups WHERE id=?", (group_id,)
     )
     member = database.fetch_one(
-        "SELECT readable FROM exact_duplicate_members WHERE group_id=? AND entry_id=?",
+        "SELECT readable FROM current_exact_duplicate_members WHERE group_id=? AND entry_id=?",
         (group_id, entry_id),
     )
     entry = database.fetch_one(
@@ -45,6 +45,11 @@ def override_canonical(database: Database, session_id: int, group_id: int, entry
             ),
         ),
     )
+    from ..canonical.roles import _assign
+    from ..constants import CanonicalRole
+
+    _assign(database, "EXACT_DUPLICATE_GROUP", group_id, CanonicalRole.CANONICAL_LOCATION,
+            entry_id, group["content_object_id"], 1.0, {"user_override": True})
     database.connect().commit()
     record_decision(
         database,

@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
+from queue import SimpleQueue
 from typing import TypeVar
 
 T = TypeVar("T")
@@ -11,23 +12,34 @@ def bounded_map(
 ) -> Iterable[U]:
     """Map with bounded in-flight futures, avoiding unbounded task queues.
 
-    Yields results as they complete. ``set.pop()`` returned an arbitrary future, so the consumer
-    blocked on whichever one the set happened to hand back even when others had already finished —
-    head-of-line blocking dressed up as an ordering.
+    Yields results as they complete. Completions arrive on a queue fed by done-callbacks, so each
+    result costs O(1). ``concurrent.futures.wait`` over every pending future made each completion
+    O(queue_size): invisible while the consumer was slower than the workers (results arrived in
+    bursts) and dominant once the consumer got fast, because every result then paid for its own
+    pass over ~1,000 futures while holding the GIL. An early exit (exception or closed generator)
+    cancels tasks that have not started instead of hashing files nobody will consume.
     """
     iterator = iter(items)
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        pending: set[Future[U]] = set()
+    done: SimpleQueue[Future[U]] = SimpleQueue()
+    inflight = 0
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
         for _ in range(max(1, queue_size)):
             try:
-                pending.add(pool.submit(fn, next(iterator)))
+                future = pool.submit(fn, next(iterator))
             except StopIteration:
                 break
-        while pending:
-            completed, pending = wait(pending, return_when=FIRST_COMPLETED)
-            for future in completed:
-                yield future.result()
-                try:
-                    pending.add(pool.submit(fn, next(iterator)))
-                except StopIteration:
-                    pass
+            inflight += 1
+            future.add_done_callback(done.put)
+        while inflight:
+            future = done.get()
+            inflight -= 1
+            yield future.result()
+            try:
+                follow_up = pool.submit(fn, next(iterator))
+            except StopIteration:
+                continue
+            inflight += 1
+            follow_up.add_done_callback(done.put)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)

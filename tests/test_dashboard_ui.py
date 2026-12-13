@@ -107,10 +107,58 @@ def test_overview_has_grouped_navigation_hero_links_and_bars(dashboard_client) -
     assert "Items suggested for review" in body
     assert "Items classified to retain" in body
     assert "Items needing attention" in body
-    assert 'class="nav-heading">Review' in body
-    assert 'class="nav-heading">Insights' in body
-    assert 'class="nav-heading">System' in body
-    assert 'class="nav-separator" aria-hidden="true">·</span>' in body
+    assert '<a class="skip-link" href="#main-content">Skip to main content</a>' in body
+    assert '<main id="main-content">' in body
+    assert (
+        '<button type="button" class="nav-drawer-toggle" aria-expanded="false" '
+        'aria-controls="primary-nav" aria-label="Open navigation menu">Menu</button>'
+    ) in body
+    assert '<div id="nav-backdrop" class="nav-backdrop" hidden></div>' in body
+    nav_start = body.index('<nav id="primary-nav" class="primary-nav" aria-label="Dashboard">')
+    nav = body[nav_start : body.index("</nav>", nav_start) + len("</nav>")]
+    assert (
+        '<button type="button" class="nav-drawer-close" aria-label="Close navigation menu">'
+        "Close ×</button>"
+    ) in nav
+    assert nav.count('<summary class="nav-trigger">') == 3
+    assert nav.count('aria-current="page"') == 1
+    assert '<a class="nav-link is-active" href="/" aria-current="page">' in nav
+    assert '<a class="nav-link" href="/review">' in nav and "<span>Review</span>" in nav
+    assert '<a class="nav-link" href="/activity">' in nav and "<span>Activity</span>" in nav
+    assert '<details class="nav-dropdown nav-dropdown--start" data-nav-dropdown="find-savings">' in nav
+    assert "<span>Find savings</span>" in nav
+    assert '<details class="nav-advanced">' in nav
+    assert '<summary class="nav-advanced-toggle">Advanced options</summary>' in nav
+    assert '<details class="nav-dropdown nav-dropdown--start" data-nav-dropdown="explore">' in nav
+    assert "<span>Explore</span>" in nav
+    assert 'class="nav-dropdown-panel nav-dropdown-panel--grid"' in nav
+    assert '<details class="nav-dropdown nav-dropdown--end" data-nav-dropdown="more">' in nav
+    assert "<span>More</span>" in nav
+    assert '<span class="nav-section-label">Diagnostics</span>' in nav
+    for href in (
+        "/wizard",
+        "/duplicates",
+        "/advanced-duplicates",
+        "/chunk-overlap",
+        "/documents",
+        "/images",
+        "/projects",
+        "/events",
+        "/derivations",
+        "/backups",
+        "/record-series",
+        "/preservation",
+        "/treemap",
+        "/coverage",
+        "/graph",
+        "/learning",
+        "/manifests",
+        "/activity?view=stages",
+        "/review?classification=ERROR",
+    ):
+        assert f'href="{href}"' in nav
+    assert 'class="nav-heading"' not in body
+    assert 'class="nav-separator"' not in body
     assert 'href="/" aria-current="page"' in body
     assert 'class="bar"' in body
     assert 'href="/duplicates"' in body
@@ -277,3 +325,27 @@ def test_search_states_when_results_are_truncated(dashboard_client) -> None:
     exact = dashboard_client.get("/search?q=Documents").text
     assert "1 match for" in exact
     assert "Refine the prefix" not in exact
+
+
+def test_glass_neobrutalist_fonts_and_light_dark_switcher(dashboard_client) -> None:
+    overview = dashboard_client.get("/")
+    assert overview.status_code == 200
+    assert 'class="header-controls"' in overview.text
+    assert "<h1>Overview</h1>" in overview.text
+    assert "hk-highlight" in overview.text
+
+    for font_name in ("SpaceGrotesk-Variable.woff2", "JetBrainsMono-Variable.woff2"):
+        resp = dashboard_client.get(f"/static/fonts/{font_name}")
+        assert resp.status_code == 200
+        assert resp.content[:4] == b"wOF2"
+        assert "default-src 'self'" in resp.headers["content-security-policy"]
+
+    switcher = dashboard_client.get("/static/theme-switch.js").text
+    assert '["light", "Light"]' in switcher
+    assert '["dark", "Dark"]' in switcher
+    assert "Hybrid Solarized" not in switcher
+
+    css = dashboard_client.get("/static/app.css").text
+    assert 'font-family: "Space Grotesk"' in css
+    assert 'font-family: "JetBrains Mono"' in css
+    assert ':root[data-theme="dark"]' in css

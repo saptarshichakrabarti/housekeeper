@@ -5,42 +5,516 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Housekeeper — {{ title }}</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font: 15px/1.5 system-ui, sans-serif; max-width: 1200px; margin: 1.5rem auto; padding: 0 1rem; }
-  h1 { margin-bottom: .25rem; }
-  nav { margin: .5rem 0 1.5rem; padding: .5rem 0; border-bottom: 1px solid #8884; font-size: .9rem; }
-  nav a { margin-right: .8rem; }
-  table { border-collapse: collapse; width: 100%; margin: .75rem 0; }
-  th, td { padding: .35rem .6rem; border: 1px solid #8884; text-align: left; vertical-align: top; }
-  th { background: #8881; }
-  code, .path { font-family: ui-monospace, monospace; font-size: .85em; word-break: break-all; }
-  .facts { border-left: 3px solid #3a7; padding-left: .8rem; }
-  .estimate { border-left: 3px solid #d90; padding-left: .8rem; }
-  .warn { color: #b00; }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .cards { display: flex; flex-wrap: wrap; gap: .6rem; }
-  .card { border: 1px solid #8884; border-radius: 6px; padding: .5rem .8rem; min-width: 8rem; }
-  .card b { font-size: 1.3rem; display: block; }
-  .overflow { overflow-x: auto; }
+  /* Housekeeper static HTML reports — self-contained Glass-Neobrutalism (Light & Dark) */
+  :root {
+    color-scheme: light dark;
+    --hk-font: "Space Grotesk", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --hk-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", "Cascadia Mono", "Menlo", monospace;
+
+    --hk-page: #edf1f6;
+    --hk-grid-line: rgba(17, 23, 34, 0.068);
+    --hk-dapple-opacity: 0.55;
+
+    --hk-text: #10151e;
+    --hk-text-muted: #475364;
+    --hk-border: rgba(16, 21, 30, 0.18);
+    --hk-border-box: rgba(16, 21, 30, 0.78);
+    --hk-border-strong: #10151e;
+    --hk-shadow-ink: #10151e;
+
+    --hk-radius-sm: 8px;
+    --hk-radius: 14px;
+    --hk-radius-lg: 18px;
+    --hk-radius-pill: 999px;
+
+    --hk-shadow-sm: 2px 2px 0 0 var(--hk-shadow-ink);
+    --hk-shadow: 3px 3px 0 0 var(--hk-shadow-ink);
+    --hk-shadow-lg: 4px 4px 0 0 var(--hk-shadow-ink);
+
+    --hk-header-bg: rgba(255, 255, 255, 0.78);
+    --hk-surface: rgba(255, 255, 255, 0.72);
+    --hk-surface-solid: #f8fafc;
+    --hk-surface-alt: rgba(238, 243, 249, 0.82);
+    --hk-table-bg: rgba(255, 255, 255, 0.88);
+    --hk-row-alt: rgba(236, 242, 249, 0.55);
+    --hk-th-bg: rgba(228, 236, 246, 0.92);
+    --hk-code-bg: rgba(226, 234, 244, 0.72);
+
+    --hk-link: #1649a8;
+    --hk-accent: #1d4ed8;
+    --hk-accent-bg: rgba(96, 165, 250, 0.22);
+    --hk-accent-box: rgba(96, 165, 250, 0.40);
+
+    --hk-ok: #0c633e;
+    --hk-ok-bg: rgba(110, 231, 183, 0.22);
+    --hk-ok-box: rgba(110, 231, 183, 0.46);
+
+    --hk-warn: #8a4c08;
+    --hk-warn-bg: rgba(252, 211, 77, 0.24);
+    --hk-warn-box: rgba(252, 211, 77, 0.46);
+
+    --hk-danger: #a31d2b;
+    --hk-danger-bg: rgba(252, 165, 165, 0.25);
+    --hk-danger-box: rgba(252, 165, 165, 0.44);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not(:has(#hk-theme-light:checked)) {
+      color-scheme: dark;
+      --hk-page: #0e1218;
+      --hk-grid-line: rgba(226, 232, 240, 0.055);
+      --hk-dapple-opacity: 0.24;
+      --hk-text: #ebf0f7;
+      --hk-text-muted: #98a6b8;
+      --hk-border: rgba(203, 213, 225, 0.16);
+      --hk-border-box: rgba(203, 213, 225, 0.56);
+      --hk-border-strong: #586982;
+      --hk-shadow-ink: #040609;
+      --hk-header-bg: rgba(20, 26, 36, 0.80);
+      --hk-surface: rgba(22, 28, 39, 0.74);
+      --hk-surface-solid: #161d28;
+      --hk-surface-alt: rgba(28, 36, 50, 0.82);
+      --hk-table-bg: rgba(20, 26, 36, 0.90);
+      --hk-row-alt: rgba(30, 39, 54, 0.55);
+      --hk-th-bg: rgba(30, 39, 54, 0.95);
+      --hk-code-bg: rgba(36, 46, 64, 0.80);
+      --hk-link: #7eb6ff;
+      --hk-accent: #60a5fa;
+      --hk-accent-bg: rgba(59, 130, 246, 0.20);
+      --hk-accent-box: rgba(59, 130, 246, 0.34);
+      --hk-ok: #4ade80;
+      --hk-ok-bg: rgba(16, 185, 129, 0.18);
+      --hk-ok-box: rgba(16, 185, 129, 0.32);
+      --hk-warn: #fbbf24;
+      --hk-warn-bg: rgba(245, 158, 11, 0.18);
+      --hk-warn-box: rgba(245, 158, 11, 0.32);
+      --hk-danger: #f87171;
+      --hk-danger-bg: rgba(239, 68, 68, 0.18);
+      --hk-danger-box: rgba(239, 68, 68, 0.32);
+    }
+  }
+
+  :root:has(#hk-theme-dark:checked) {
+    color-scheme: dark;
+    --hk-page: #0e1218;
+    --hk-grid-line: rgba(226, 232, 240, 0.055);
+    --hk-dapple-opacity: 0.24;
+    --hk-text: #ebf0f7;
+    --hk-text-muted: #98a6b8;
+    --hk-border: rgba(203, 213, 225, 0.16);
+    --hk-border-box: rgba(203, 213, 225, 0.56);
+    --hk-border-strong: #586982;
+    --hk-shadow-ink: #040609;
+    --hk-header-bg: rgba(20, 26, 36, 0.80);
+    --hk-surface: rgba(22, 28, 39, 0.74);
+    --hk-surface-solid: #161d28;
+    --hk-surface-alt: rgba(28, 36, 50, 0.82);
+    --hk-table-bg: rgba(20, 26, 36, 0.90);
+    --hk-row-alt: rgba(30, 39, 54, 0.55);
+    --hk-th-bg: rgba(30, 39, 54, 0.95);
+    --hk-code-bg: rgba(36, 46, 64, 0.80);
+    --hk-link: #7eb6ff;
+    --hk-accent: #60a5fa;
+    --hk-accent-bg: rgba(59, 130, 246, 0.20);
+    --hk-accent-box: rgba(59, 130, 246, 0.34);
+    --hk-ok: #4ade80;
+    --hk-ok-bg: rgba(16, 185, 129, 0.18);
+    --hk-ok-box: rgba(16, 185, 129, 0.32);
+    --hk-warn: #fbbf24;
+    --hk-warn-bg: rgba(245, 158, 11, 0.18);
+    --hk-warn-box: rgba(245, 158, 11, 0.32);
+    --hk-danger: #f87171;
+    --hk-danger-bg: rgba(239, 68, 68, 0.18);
+    --hk-danger-box: rgba(239, 68, 68, 0.32);
+  }
+
+  :root:has(#hk-theme-light:checked) {
+    color-scheme: light;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  body {
+    font: 400 15px/1.55 var(--hk-font);
+    color: var(--hk-text);
+    background: var(--hk-page);
+    max-width: 1260px;
+    margin: 1.35rem auto 2.75rem;
+    padding: 0 1.15rem;
+    position: relative;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: -2;
+    background-image:
+      linear-gradient(to right, var(--hk-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--hk-grid-line) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: -1;
+    opacity: var(--hk-dapple-opacity);
+    filter: blur(1px);
+    background-size: 480px 320px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='480' height='320' viewBox='0 0 480 320'%3E%3Cg fill='%23475569'%3E%3Crect x='41' y='41' width='39' height='39' fill-opacity='.11'/%3E%3Crect x='201' y='1' width='39' height='39' fill-opacity='.08'/%3E%3Crect x='361' y='81' width='39' height='39' fill-opacity='.12'/%3E%3Crect x='121' y='161' width='39' height='39' fill-opacity='.09'/%3E%3Crect x='281' y='121' width='39' height='39' fill-opacity='.07'/%3E%3Crect x='441' y='201' width='39' height='39' fill-opacity='.11'/%3E%3Crect x='81' y='241' width='39' height='39' fill-opacity='.08'/%3E%3Crect x='321' y='241' width='39' height='39' fill-opacity='.10'/%3E%3C/g%3E%3Cg fill='%232563eb'%3E%3Crect x='161' y='81' width='39' height='39' fill-opacity='.08'/%3E%3Crect x='401' y='41' width='39' height='39' fill-opacity='.07'/%3E%3Crect x='241' y='201' width='39' height='39' fill-opacity='.09'/%3E%3Crect x='1' y='121' width='39' height='39' fill-opacity='.06'/%3E%3C/g%3E%3Cg fill='%2310b981'%3E%3Crect x='281' y='41' width='39' height='39' fill-opacity='.07'/%3E%3Crect x='161' y='281' width='39' height='39' fill-opacity='.08'/%3E%3C/g%3E%3C/svg%3E");
+  }
+
+  .report-header {
+    background: var(--hk-header-bg);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 2px solid var(--hk-border-strong);
+    border-radius: var(--hk-radius-lg);
+    box-shadow: var(--hk-shadow-lg);
+    padding: 0.9rem 1.2rem;
+    margin-bottom: 1.45rem;
+  }
+
+  .report-header__top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem 1rem;
+  }
+
+  .report-brand {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem;
+  }
+
+  .report-brand__wordmark {
+    font-size: 1.45rem;
+    font-weight: 700;
+    letter-spacing: -0.05em;
+    line-height: 1.05;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    padding: 0.18rem 0.65rem 0.22rem;
+    background: var(--hk-accent-box);
+    border: 1.5px solid var(--hk-border-box);
+    border-radius: var(--hk-radius-sm);
+  }
+
+  h2, h3 {
+    font-weight: 700;
+    letter-spacing: -0.035em;
+    line-height: 1.2;
+  }
+
+  h2 { font-size: 1.24rem; margin: 1.35rem 0 0.6rem; }
+  h3 { font-size: 1.02rem; margin: 1rem 0 0.45rem; }
+
+  /* Zero-JS pure-CSS Light / Dark pill switcher */
+  .report-theme {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    background: var(--hk-surface-alt);
+    border: 1.5px solid var(--hk-border-strong);
+    border-radius: var(--hk-radius-pill);
+    box-shadow: var(--hk-shadow-sm);
+  }
+
+  .report-theme input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .report-theme label {
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--hk-text-muted);
+    padding: 0.22rem 0.66rem;
+    border: 1.5px solid transparent;
+    border-radius: var(--hk-radius-pill);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .report-theme label:hover {
+    color: var(--hk-text);
+    background: var(--hk-accent-bg);
+  }
+
+  .report-theme input:checked + label {
+    color: var(--hk-text);
+    background: var(--hk-accent-box);
+    border-color: var(--hk-border-strong);
+    font-weight: 700;
+  }
+
+  nav {
+    margin: 0.7rem 0 0;
+    padding: 0.65rem 0 0;
+    border-top: 1px solid var(--hk-border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    font-size: 0.86rem;
+  }
+
+  nav a {
+    color: var(--hk-text);
+    font-weight: 500;
+    text-decoration: none;
+    padding: 0.18rem 0.6rem;
+    border: 1.5px solid transparent;
+    border-radius: var(--hk-radius-pill);
+  }
+
+  nav a:hover {
+    background: var(--hk-accent-bg);
+    border-color: var(--hk-border-box);
+  }
+
+  a { color: var(--hk-link); text-underline-offset: 0.18em; }
+
+  code, .path {
+    font-family: var(--hk-font-mono);
+    font-size: 0.86em;
+    word-break: break-all;
+  }
+
+  code {
+    background: var(--hk-code-bg);
+    border: 1px solid var(--hk-border);
+    border-radius: 5px;
+    padding: 0.08em 0.35em;
+  }
+
+  /* Semantic callouts & section boxes */
+  section.facts,
+  section.estimate {
+    background: var(--hk-surface);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 2px solid var(--hk-border-strong);
+    border-radius: var(--hk-radius);
+    box-shadow: var(--hk-shadow);
+    padding: 1rem 1.2rem;
+    margin: 1.1rem 0;
+  }
+
+  section.facts > h2:first-child,
+  section.facts > h3:first-child,
+  section.estimate > h2:first-child {
+    margin-top: 0;
+  }
+
+  section.estimate {
+    background: var(--hk-warn-bg);
+  }
+
+  p.facts {
+    background: var(--hk-ok-bg);
+    border: 1.5px solid var(--hk-border-strong);
+    border-left: 5px solid var(--hk-ok);
+    border-radius: var(--hk-radius);
+    box-shadow: var(--hk-shadow-sm);
+    padding: 0.72rem 1rem;
+    margin: 0.9rem 0;
+  }
+
+  p.estimate {
+    background: var(--hk-warn-bg);
+    border: 1.5px solid var(--hk-border-strong);
+    border-left: 5px solid var(--hk-warn);
+    border-radius: var(--hk-radius);
+    box-shadow: var(--hk-shadow-sm);
+    padding: 0.72rem 1rem;
+    margin: 0.9rem 0;
+  }
+
+  span.estimate {
+    display: inline-block;
+    background: var(--hk-warn-box);
+    color: var(--hk-text);
+    border: 1.5px solid var(--hk-border-box);
+    border-radius: 7px;
+    padding: 0.06em 0.42em 0.1em;
+    font-weight: 700;
+  }
+
+  p.warn {
+    background: var(--hk-danger-bg);
+    color: var(--hk-text);
+    border: 1.5px solid var(--hk-border-strong);
+    border-left: 5px solid var(--hk-danger);
+    border-radius: var(--hk-radius);
+    box-shadow: var(--hk-shadow-sm);
+    padding: 0.72rem 1rem;
+    margin: 0.9rem 0;
+    font-weight: 500;
+  }
+
+  span.warn {
+    display: inline-block;
+    font-size: 0.78em;
+    background: var(--hk-danger-box);
+    color: var(--hk-text);
+    border: 1.5px solid var(--hk-border-box);
+    border-radius: 7px;
+    padding: 0.08em 0.45em;
+    vertical-align: middle;
+  }
+
+  /* Metric cards */
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 0.75rem;
+    margin: 0.95rem 0;
+  }
+
+  .card {
+    background: var(--hk-surface);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 2px solid var(--hk-border-strong);
+    border-radius: var(--hk-radius);
+    box-shadow: var(--hk-shadow-sm);
+    padding: 0.72rem 0.9rem;
+    min-width: 8rem;
+    font-size: 0.86rem;
+  }
+
+  .card b {
+    font-size: 1.45rem;
+    font-weight: 700;
+    letter-spacing: -0.035em;
+    font-variant-numeric: tabular-nums;
+    display: block;
+    line-height: 1.15;
+    margin-bottom: 0.15rem;
+  }
+
+  /* Tables & overflow frames */
+  .overflow {
+    overflow-x: auto;
+    background: var(--hk-table-bg);
+    border: 2px solid var(--hk-border-strong);
+    border-radius: var(--hk-radius);
+    box-shadow: var(--hk-shadow);
+    margin: 0.75rem 0 1.15rem;
+  }
+
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 0;
+  }
+
+  :not(.overflow) > table {
+    background: var(--hk-table-bg);
+    border: 2px solid var(--hk-border-strong);
+    border-radius: var(--hk-radius);
+    box-shadow: var(--hk-shadow-sm);
+    overflow: hidden;
+    margin: 0.75rem 0;
+  }
+
+  th, td {
+    padding: 0.48rem 0.68rem;
+    border-bottom: 1px solid var(--hk-border);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  th {
+    background: var(--hk-th-bg);
+    font-weight: 700;
+    font-size: 0.8rem;
+    border-bottom: 1.5px solid var(--hk-border-strong);
+  }
+
+  tr:last-child td { border-bottom: none; }
+  tr:nth-child(even) td { background: var(--hk-row-alt); }
+
+  .num {
+    text-align: right;
+    font-family: var(--hk-font-mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  footer {
+    margin-top: 2rem;
+    padding: 0.85rem 1.15rem;
+    background: var(--hk-surface);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 2px solid var(--hk-border-strong);
+    border-radius: var(--hk-radius);
+    box-shadow: var(--hk-shadow);
+    color: var(--hk-text-muted);
+    font-size: 0.84rem;
+  }
+
+  footer b { color: var(--hk-text); }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .report-header, section.facts, section.estimate, .card, footer {
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      background: var(--hk-surface-solid);
+    }
+  }
 </style>
 </head>
 <body>
-<nav>
-  <a href="summary.html">Summary</a>
-  <a href="changes.html">Changes</a>
-  <a href="coverage.html">Coverage</a>
-  <a href="inventory.html">Inventory</a>
-  <a href="exact_duplicates.html">Duplicates</a>
-  <a href="directory_overlap.html">Overlap</a>
-  <a href="document_versions.html">Doc versions</a>
-  <a href="image_groups.html">Images</a>
-  <a href="large_files.html">Large files</a>
-  <a href="projects.html">Projects</a>
-  <a href="errors.html">Errors</a>
-</nav>
-<h1>{{ title }}</h1>
+<header class="report-header">
+  <div class="report-header__top">
+    <div class="report-brand">
+      <strong class="report-brand__wordmark">Housekeeper</strong>
+      <h1>{{ title }}</h1>
+    </div>
+    <div class="report-theme" role="group" aria-label="Color theme">
+      <input type="radio" name="hk-report-theme" id="hk-theme-light">
+      <label for="hk-theme-light">Light</label>
+      <input type="radio" name="hk-report-theme" id="hk-theme-dark">
+      <label for="hk-theme-dark">Dark</label>
+    </div>
+  </div>
+  {% if not standalone %}
+  <nav aria-label="Reports">
+    <a href="summary.html">Summary</a>
+    <a href="changes.html">Changes</a>
+    <a href="coverage.html">Coverage</a>
+    <a href="inventory.html">Inventory</a>
+    <a href="exact_duplicates.html">Duplicates</a>
+    <a href="directory_overlap.html">Overlap</a>
+    <a href="document_versions.html">Doc versions</a>
+    <a href="image_groups.html">Images</a>
+    <a href="large_files.html">Large files</a>
+    <a href="projects.html">Projects</a>
+    <a href="errors.html">Errors</a>
+  </nav>
+  {% endif %}
+</header>
+<main>
 {% block content %}{% endblock %}
-<footer style="margin-top:2rem;color:#8888;font-size:.8rem">
+</main>
+<footer>
   Facts and estimates are shown separately. Estimated reviewable bytes are <b>not</b> guaranteed
   reclaimable space. Housekeeper never permanently deletes files.
 </footer>

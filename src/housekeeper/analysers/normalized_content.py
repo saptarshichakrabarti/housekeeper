@@ -179,14 +179,16 @@ def _ensure_content_objects(database, config, scope) -> None:
     # The suffix filter is in SQL now, not a Python skip after fetching: the shared identity service
     # consumes the stream directly, and there is no per-row work left to do here.
     stream = stream_identity_candidates(
-        database.reader(),
+        database,
         f"""SELECT e.id,e.scan_run_id,e.absolute_path,e.device_id,e.inode_or_file_id,e.nlink
            FROM filesystem_entries e LEFT JOIN entry_content_links l ON l.entry_id=e.id
            WHERE e.entry_type='file' AND l.entry_id IS NULL AND e.id IN ({entry_sql})
-           AND lower(e.suffix) IN ({marks}){{keyset}}""",
+           AND lower(e.suffix) IN ({marks})""",
         (*params, *suffixes),
     )
-    ensure_content_identity(database, config, stream, progress_phase="hashing for normalization")
+    ensure_content_identity(
+        database, config, stream, scan_run_id=scope.single_run_id, progress_phase="hashing for normalization"
+    )
 
 
 def run_normalized_content_analysis(database, config, scope=None, job_id=None) -> dict[str, int]:

@@ -48,6 +48,7 @@ REPORT_KINDS = (
 #: ``scope_json`` carries the rest (which source, which kind), so a resume needs nothing else.
 RESUMABLE: dict[str, str] = {
     "QUICKSTART": "quickstart",
+    "SCAN": "inventory",
     "ANALYSE_ALL": "analyse",
     "CLASSIFICATION": "classify",
     "REPORT_GENERATION": "report",
@@ -122,7 +123,7 @@ class OperationRunner:
             raise ValueError(f"cannot resume a {row['job_type']} job from the dashboard")
         scope = json.loads(row["scope_json"] or "{}")
         kwargs: dict[str, Any] = {"resumes": int(root["id"])}
-        if operation == "quickstart":
+        if operation in {"quickstart", "inventory"}:
             kwargs["source"] = scope.get("source_root")
             if not kwargs["source"]:
                 raise ValueError("job records no source to scan")
@@ -160,6 +161,8 @@ class OperationRunner:
                     full=bool(kwargs.get("full")),
                     resumes=self._resumes,
                 )
+            elif operation == "inventory":
+                self._run_inventory(database, Path(kwargs["source"]))
             elif operation == "analyse":
                 self._run_analyse(database, kwargs["kind"])
             elif operation == "classify":
@@ -219,6 +222,33 @@ class OperationRunner:
             parent_job_id=parent_job_id,
         ) as job_id:
             return callback(job_id)
+
+    def _run_inventory(self, database: Database, source_root: Path) -> None:
+        """Index a drive and nothing else — metadata only, no hashing and no analysis.
+
+        The quickstart pipeline scans *and* runs every analyser (including content hashing). This
+        operation is the first stage of that pipeline on its own: it records filesystem entries for
+        ``source_root`` and stops. The scanner owns its own durable ``SCAN`` job lifecycle
+        (RUNNING → COMPLETED, and PAUSED/CANCELLED/INTERRUPTED on an interrupt), so a resume is a
+        plain re-submission that continues the interrupted walk from its frontier.
+        """
+        from ..scanner import DriveScanner
+
+        if not source_root.exists():
+            raise FileNotFoundError(f"source path does not exist: {source_root}")
+        if not source_root.is_dir():
+            raise NotADirectoryError(f"source must be a directory, not a file: {source_root}")
+        # Pre-create the SCAN job so this run carries the dashboard scope (and the resume link) the
+        # service and the resume path read. The scanner adopts this id instead of minting its own,
+        # then drives it RUNNING → COMPLETED (or settles it on an interrupt).
+        from ..jobs import create_job
+
+        scope: dict[str, Any] = {"gui": "inventory", "source_root": str(source_root)}
+        if self._resumes is not None:
+            scope["resumes"] = self._resumes
+        job_id = create_job(database, "SCAN", scope, config_fingerprint(self._config))
+        scanner = DriveScanner(database, self._config)
+        scanner.scan(source_root, job_id=job_id)
 
     def _run_analyse(self, database: Database, kind: str) -> None:
         from ..analysers.directory_overlap import run_directory_overlap_analysis

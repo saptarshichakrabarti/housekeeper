@@ -77,10 +77,12 @@ def load_manifest(path: Path) -> list[ManifestEntry]:
             if not line.strip():
                 continue
             r = json.loads(line)
+            if r.get("approved", False) is not False and r.get("approved") is not True:
+                raise ValueError("JSON approval must be true or false")
             digest, algorithm = _declared_hash(r)
             result.append(
                 ManifestEntry(
-                    bool(r.get("approved", False)),
+                    r.get("approved", False),
                     int(r["entry_id"]),
                     r["source_path"],
                     r["relative_path"],
@@ -184,25 +186,72 @@ def validate_manifest_schema(entries):
 
 
 def validate_manifest_against_database(entries, database):
+    """Only current, reviewable entries can authorize a move, regardless of CSV edits."""
+    from .canonical.roles import roles_lost_if_moved
+
     errors = []
+    approved = {e.entry_id for e in entries if e.approved}
     for e in entries:
-        # Deliberately the base table, not current_entries: this resolves an entry id a human
-        # already approved in a manifest, which may predate a later rescan. Scoping it would turn
-        # "the drive changed under you" into "missing entry", and the drift and hash checks below
-        # are what actually decide whether the move is still safe.
         r = database.fetch_one(
-            """SELECT e.absolute_path,e.size_bytes,s.full_hash,s.hash_algorithm,s.hash_status
-               FROM filesystem_entries e LEFT JOIN file_signatures s ON s.entry_id=e.id WHERE e.id=?""",
+            """SELECT e.absolute_path,e.relative_path,e.size_bytes,e.entry_type,e.scan_status,
+                      e.nlink,s.full_hash,s.hash_algorithm,s.hash_status,c.classification,
+                      l.content_object_id,co.full_hash AS linked_hash,co.hash_algorithm AS linked_algorithm,
+                      co.size_bytes AS linked_size
+               FROM current_entries e LEFT JOIN file_signatures s ON s.entry_id=e.id
+               LEFT JOIN classifications c ON c.entry_id=e.id
+               LEFT JOIN entry_content_links l ON l.entry_id=e.id AND l.link_status='VERIFIED'
+                    AND l.hash_verified=1 AND l.size_verified=1
+               LEFT JOIN content_objects co ON co.id=l.content_object_id
+               WHERE e.id=?""",
             (e.entry_id,),
         )
         if not r:
-            errors.append(f"missing entry {e.entry_id}")
-        elif r["absolute_path"] != e.source_path or r["size_bytes"] != e.size_bytes:
+            errors.append(
+                f"missing entry {e.entry_id} in current inventory, export a fresh manifest"
+            )
+        elif (
+            r["absolute_path"] != e.source_path
+            or r["size_bytes"] != e.size_bytes
+            or r["relative_path"] != e.relative_path
+        ):
             errors.append(f"source drift for {e.entry_id}")
-        elif e.approved and not same_hash_algorithm(r["hash_algorithm"], e.expected_hash_algorithm):
-            # Equal digests under different functions would be a collision, not a match, so this
-            # is reported as its own error rather than left to look like an ordinary mismatch.
+        elif not e.approved:
+            continue
+        elif not same_hash_algorithm(r["hash_algorithm"], e.expected_hash_algorithm):
             errors.append(f"hash algorithm mismatch for {e.entry_id}")
-        elif e.approved and (r["full_hash"] != e.expected_hash or r["hash_status"] not in {"OK", "VERIFIED"}):
+        elif (
+            r["full_hash"] != e.expected_hash
+            or r["hash_status"] not in {"OK", "VERIFIED"}
+            or r["linked_hash"] != e.expected_hash
+            or r["linked_size"] != e.size_bytes
+            or not same_hash_algorithm(r["linked_algorithm"], e.expected_hash_algorithm)
+            or r["entry_type"] != "file"
+            or r["scan_status"] != "OK"
+        ):
             errors.append(f"unverified approved entry {e.entry_id}")
+        elif (r["nlink"] or 0) > 1:
+            errors.append(f"hard-linked entry {e.entry_id} requires separate review")
+        elif (
+            not (r["classification"] or "").startswith("REVIEW_")
+            or r["classification"] != e.classification
+        ):
+            errors.append(
+                f"entry {e.entry_id} has a missing, changed or non-reviewable classification"
+            )
+    if approved:
+        # Even if the manifest also has classification errors, explain why approving
+        # an entire group is never allowed. Physical aliases are checked again on disk.
+        if database.fetch_one(
+            """WITH approved AS (SELECT value AS id FROM json_each(?))
+               SELECT 1 FROM exact_duplicate_members m JOIN current_entries e ON e.id=m.entry_id
+               WHERE m.group_id IN (SELECT group_id FROM exact_duplicate_members
+                                    WHERE entry_id IN (SELECT id FROM approved))
+               GROUP BY m.group_id HAVING MIN(m.entry_id IN (SELECT id FROM approved))=1 LIMIT 1""",
+            (json.dumps(sorted(approved)),),
+        ):
+            errors.append("refusing to move the last verified copy of a duplicate group")
+        for lost in roles_lost_if_moved(database, approved):
+            errors.append(
+                f"would remove canonical role {lost['role']} for group {lost['group_id']}"
+            )
     return errors

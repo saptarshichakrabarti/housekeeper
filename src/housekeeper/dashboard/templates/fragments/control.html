@@ -1,47 +1,139 @@
-{% set busy = status.state == 'running' %}
+{% set busy = status.state == 'running' or runner_busy %}
+{% set can_analyse = pipeline.has_complete_scan and not busy %}
 <section class="card{% if status.state == 'error' %} card--danger{% elif status.state == 'running' %} card--ok{% endif %}">
   <strong>{{ status.state }}</strong>{% if status.operation %} — {{ status.operation }}{% endif %}
   {% if status.stage and status.stage_total %}<br>Stage {{ status.stage }}/{{ status.stage_total }}{% if status.current_item %}: {{ status.current_item }}{% endif %}{% endif %}
   {% if status.state == 'error' and status.error %}<br>{{ status.error }}{% endif %}
 </section>
+
+<section class="card" aria-label="Pipeline status">
+  <h3>Pipeline status</h3>
+  <p>
+    Logical {{ pipeline.logical_bytes | filesizeformat }} across every path ·
+    <strong>{{ pipeline.reclaimable_bytes | filesizeformat }} reclaimable</strong>
+    (estimate — not guaranteed savings) ·
+    {{ pipeline.duplicate_groups | thousands }} duplicate group{{ 's' if pipeline.duplicate_groups != 1 }}
+    ({{ pipeline.duplicate_paths | thousands }} path{{ 's' if pipeline.duplicate_paths != 1 }} across
+    {{ pipeline.independent_copies | thousands }} independent cop{{ 'y' if pipeline.independent_copies == 1 else 'ies' }}).
+    {% if pipeline.stale %}<span class="pill pill--warn">provisional — refresh summaries</span>{% endif %}
+  </p>
+  {% if not pipeline.sources %}
+  <p class="empty-state">No source has been indexed yet. Run <strong>Inventory</strong> below to build the first generation.</p>
+  {% else %}
+  <ul class="pipeline-sources">
+    {% for src in pipeline.sources %}
+    <li class="pipeline-source">
+      <div class="pipeline-source__head">
+        <strong>{{ src.display_name }}</strong>
+        {% if src.provisional %}
+          <span class="pill pill--warn" title="The newest run has not reached COMPLETE">provisional · {{ src.latest_status }}</span>
+        {% elif src.complete %}
+          <span class="pill pill--ok">completed run #{{ src.generation }}</span>
+        {% else %}
+          <span class="pill">no complete scan</span>
+        {% endif %}
+      </div>
+      <dl class="pipeline-source__facts">
+        <div><dt>Completed runs</dt><dd>{{ src.generation }}{% if src.latest_run_id %} · latest run #{{ src.latest_run_id }}{% endif %}</dd></div>
+        <div><dt>Bytes scanned</dt><dd>{{ src.bytes_scanned | filesizeformat }}</dd></div>
+        <div><dt>Unverified content</dt><dd>
+          {% if src.unverified_bytes is none %}<span class="pill pill--warn">provisional — no matching evidence</span>
+          {% else %}{{ src.unverified_bytes | filesizeformat }} not yet hash-verified{% endif %}
+        </dd></div>
+        <div><dt>Reused evidence</dt><dd>
+          {% if src.reused_files is none %}unknown
+          {% else %}{{ src.reused_files | thousands }} file{{ 's' if src.reused_files != 1 }}{% endif %}
+        </dd></div>
+        {% if src.provisional %}
+        <div><dt>Work remaining</dt><dd>{{ src.outstanding_directories | thousands }} director{{ 'y' if src.outstanding_directories == 1 else 'ies' }} pending</dd></div>
+        {% endif %}
+        {% if src.unreadable_directories %}
+        <div><dt>Unreadable</dt><dd class="count-error">{{ src.unreadable_directories | thousands }} director{{ 'y' if src.unreadable_directories == 1 else 'ies' }} (coverage gap)</dd></div>
+        {% endif %}
+        <div><dt>Last durable checkpoint</dt><dd>
+          {% if src.completed_at %}completed {{ src.completed_at | relativetime }}
+          {% elif src.last_checkpoint_at %}checkpoint {{ src.last_checkpoint_at | relativetime }}
+          {% else %}none yet{% endif %}
+        </dd></div>
+      </dl>
+      {% if src.retry_job_id and not read_only %}
+      <form hx-post="/control/retry" hx-target="#control-panel" hx-swap="innerHTML">
+        <input type="hidden" name="job_id" value="{{ src.retry_job_id }}">
+        <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Retry {{ src.latest_status | lower if src.latest_status }} run</button></div>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
 {% if read_only %}
 <p><em>Dashboard is read-only; operational controls are disabled.</em></p>
 {% else %}
 <section class="card">
-  <h3>Scan</h3>
-  <form hx-post="/control/scan" hx-target="#control-panel" hx-swap="innerHTML">
+  <h3>Inventory</h3>
+  <p>Index a drive (read-only on the source). <strong>Build inventory</strong> records file metadata only — it does not hash contents and does not analyse anything. <strong>Scan &amp; analyse (full pipeline)</strong> indexes, then hashes and analyses in one pass. Either way a re-scan reuses verified evidence from the last complete scan (it may extend the existing snapshot rather than always starting a new generation).</p>
+  <form hx-target="#control-panel" hx-swap="innerHTML">
     <label>Directory <input type="text" name="path" id="control-path" size="60" required hx-preserve="true"{% if busy %} disabled{% endif %}></label>
     <button type="button" id="control-pick-folder" hx-get="/fragments/folders" hx-target="#folder-browser-body" hx-swap="innerHTML"{% if busy %} disabled{% endif %}>Choose folder…</button>
-    <label><input type="checkbox" name="full" value="1"{% if busy %} disabled{% endif %}> Re-run every stage (skip reuse of unchanged stages)</label>
-    <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Scan</button></div>
+    <label><input type="checkbox" name="full" value="1"{% if busy %} disabled{% endif %}> Full pipeline: re-run every stage (skip reuse of unchanged stages)</label>
+    <div class="controls">
+      <button type="submit" hx-post="/control/inventory"{% if busy %} disabled{% endif %}>Build inventory</button>
+      <button type="submit" hx-post="/control/scan"{% if busy %} disabled{% endif %}>Scan &amp; analyse (full pipeline)</button>
+    </div>
   </form>
 </section>
 <section class="card">
-  <h3>Analyse</h3>
-  <form hx-post="/control/analyse" hx-target="#control-panel" hx-swap="innerHTML">
-    <label>Kind <select name="kind"{% if busy %} disabled{% endif %}><option value="all">all</option>{% for kind in analyse_kinds %}<option value="{{ kind }}">{{ kind }}</option>{% endfor %}</select></label>
-    <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Analyse</button></div>
+  <h3>Exact copies</h3>
+  <p>Find byte-identical duplicate groups over the current inventory. {% if not pipeline.has_complete_scan %}<em>Needs a completed inventory first.</em>{% endif %}</p>
+  <form hx-post="/control/exact-copies" hx-target="#control-panel" hx-swap="innerHTML">
+    <div class="controls"><button type="submit"{% if not can_analyse %} disabled{% endif %}>Find exact copies</button></div>
   </form>
 </section>
 <section class="card">
-  <h3>Classify</h3>
-  <form hx-post="/control/classify" hx-target="#control-panel" hx-swap="innerHTML">
-    <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Classify</button></div>
+  <h3>Compare drives</h3>
+  <p>Directory-overlap analysis: which folders across the current inventory share the same content. {% if not pipeline.has_complete_scan %}<em>Needs a completed inventory first.</em>{% endif %}</p>
+  <form hx-post="/control/compare-drives" hx-target="#control-panel" hx-swap="innerHTML">
+    <div class="controls"><button type="submit"{% if not can_analyse %} disabled{% endif %}>Compare drives</button></div>
   </form>
 </section>
 <section class="card">
-  <h3>Report</h3>
-  <form hx-post="/control/report" hx-target="#control-panel" hx-swap="innerHTML">
-    <label>Kind <select name="kind"{% if busy %} disabled{% endif %}><option value="all">all</option>{% for kind in report_kinds %}<option value="{{ kind }}">{{ kind }}</option>{% endfor %}</select></label>
-    <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Report</button></div>
+  <h3>Deep analysis</h3>
+  <p>Run every analyser (duplicates, overlap, documents, images, media, archives, projects) in one pausable pass. {% if not pipeline.has_complete_scan %}<em>Needs a completed inventory first.</em>{% endif %}</p>
+  <form hx-post="/control/deep-analysis" hx-target="#control-panel" hx-swap="innerHTML">
+    <div class="controls"><button type="submit"{% if not can_analyse %} disabled{% endif %}>Run deep analysis</button></div>
   </form>
 </section>
-<section class="card card--danger">
-  <h3>Purge</h3>
-  <p>Deletes every recorded scan run, everything derived from one, and the generated report files. The source drive is not touched.</p>
-  <form hx-post="/control/purge" hx-target="#control-panel" hx-swap="innerHTML"
-        hx-confirm="Delete every recorded run, all derived analysis and all generated reports? This cannot be undone.">
-    <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Purge all runs</button></div>
-  </form>
-</section>
+<details class="card">
+  <summary><strong>Advanced</strong> — individual analyse kinds, classify, reports, purge</summary>
+  <section class="card">
+    <h3>Analyse (single kind)</h3>
+    <form hx-post="/control/analyse" hx-target="#control-panel" hx-swap="innerHTML">
+      <label>Kind <select name="kind"{% if busy %} disabled{% endif %}><option value="all">all</option>{% for kind in analyse_kinds %}<option value="{{ kind }}">{{ kind }}</option>{% endfor %}</select></label>
+      <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Analyse</button></div>
+    </form>
+  </section>
+  <section class="card">
+    <h3>Classify</h3>
+    <form hx-post="/control/classify" hx-target="#control-panel" hx-swap="innerHTML">
+      <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Classify</button></div>
+    </form>
+  </section>
+  <section class="card">
+    <h3>Report</h3>
+    <form hx-post="/control/report" hx-target="#control-panel" hx-swap="innerHTML">
+      <label>Kind <select name="kind"{% if busy %} disabled{% endif %}><option value="all">all</option>{% for kind in report_kinds %}<option value="{{ kind }}">{{ kind }}</option>{% endfor %}</select></label>
+      <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Report</button></div>
+    </form>
+  </section>
+  <section class="card card--danger">
+    <h3>Purge</h3>
+    <p>Deletes every recorded scan run, everything derived from one, and the generated report files. The source drive is not touched.</p>
+    <form hx-post="/control/purge" hx-target="#control-panel" hx-swap="innerHTML"
+          hx-confirm="Delete every recorded run, all derived analysis and all generated reports? This cannot be undone.">
+      <div class="controls"><button type="submit"{% if busy %} disabled{% endif %}>Purge all runs</button></div>
+    </form>
+  </section>
+</details>
 {% endif %}

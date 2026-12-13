@@ -1,10 +1,9 @@
 import json
-import os
-import shutil
 from pathlib import Path
 
 from .constants import LEGACY_HASH_ALGORITHM
 from .hashing import compute_full_hash
+from .verified_transfer import regular_file, require_transfer_support, verified_transfer
 
 
 def _algorithm(record: dict) -> str:
@@ -34,9 +33,8 @@ def verify_transaction(manifest: Path) -> list[dict]:
             destination = Path(record["destination_path"])
             if not destination.is_file():
                 record["verify_status"] = "MISSING_DESTINATION"
-            elif (
-                compute_full_hash(destination, _algorithm(record), 8_388_608).digest
-                != record.get("expected_hash")
+            elif compute_full_hash(destination, _algorithm(record), 8_388_608).digest != record.get(
+                "expected_hash"
             ):
                 record["verify_status"] = "HASH_MISMATCH"
             else:
@@ -45,7 +43,7 @@ def verify_transaction(manifest: Path) -> list[dict]:
     return results
 
 
-def restore_transaction(manifest: Path, dry_run=False, yes=False):
+def restore_transaction(manifest: Path, dry_run=False, yes=False, database=None):
     results = []
     for line in manifest.read_text(encoding="utf-8").splitlines():
         r = json.loads(line)
@@ -53,30 +51,53 @@ def restore_transaction(manifest: Path, dry_run=False, yes=False):
             continue
         src, dst = Path(r["destination_path"]), Path(r["source_path"])
         algorithm = _algorithm(r)
-        if not src.is_file():
+        if src.is_symlink() or src.parent.resolve() != src.absolute().parent:
+            r["restore_status"] = "UNSAFE_SOURCE"
+        elif not src.is_file():
             r["restore_status"] = "MISSING_REVIEW_COPY"
+        elif src.stat().st_nlink != 1:
+            r["restore_status"] = "UNSAFE_SOURCE"
         elif compute_full_hash(src, algorithm, 8_388_608).digest != r["expected_hash"]:
             r["restore_status"] = "HASH_MISMATCH"
+        elif dst.is_symlink() or dst.parent.resolve() != dst.absolute().parent:
+            r["restore_status"] = "UNSAFE_DESTINATION"
         elif dst.exists():
             r["restore_status"] = (
                 "DESTINATION_EXISTS"
-                if compute_full_hash(dst, algorithm, 8_388_608).digest != r["expected_hash"]
+                if not dst.is_file()
+                or compute_full_hash(dst, algorithm, 8_388_608).digest != r["expected_hash"]
                 else "ALREADY_SATISFIED"
             )
         elif not dry_run and not yes:
             r["restore_status"] = "CONFIRMATION_REQUIRED"
-        elif not dry_run:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            # Copy, verify, then remove the review copy; never replace an existing path.
-            shutil.copy2(src, dst)
-            restored = compute_full_hash(dst, algorithm, 8_388_608)
-            if restored.digest != r["expected_hash"]:
-                dst.unlink(missing_ok=True)
-                r["restore_status"] = "DESTINATION_VERIFICATION_FAILED"
-            else:
-                os.unlink(src)
-                r["restore_status"] = "RESTORED"
         else:
-            r["restore_status"] = "DRY_RUN"
+            try:
+                require_transfer_support()
+                if dry_run:
+                    r["restore_status"] = "DRY_RUN"
+                else:
+                    warning = verified_transfer(
+                        src, dst, algorithm, r["expected_hash"], regular_file(src), lambda: None
+                    )
+                    if warning:
+                        r["restore_warning"] = warning
+                    r["restore_status"] = "RESTORED"
+            except (OSError, ValueError) as exc:
+                r.update(restore_status="FAILED", restore_error=str(exc))
+        if database is not None and not dry_run and yes:
+            database.connect().execute(
+                """UPDATE move_transactions SET restore_status=?,
+                   restored_at=CASE WHEN ?='RESTORED' THEN CURRENT_TIMESTAMP ELSE restored_at END
+                   WHERE transaction_run_id=? AND source_path=? AND destination_path=? AND expected_hash=?""",
+                (
+                    r["restore_status"],
+                    r["restore_status"],
+                    manifest.stem,
+                    str(dst),
+                    str(src),
+                    r["expected_hash"],
+                ),
+            )
+            database.connect().commit()
         results.append(r)
     return results

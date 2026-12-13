@@ -99,38 +99,158 @@ def build_inventory_context(database, config) -> dict:
     return {"title": "Inventory", "directories": directories, "extensions": extensions}
 
 
-def build_duplicates_context(database, config) -> dict:
+# The workspace-wide duplicates relation: published verified groups over the current inventory.
+# The standalone (``scan_run_id``) search reads one scan's verified links directly; see
+# build_duplicates_context.
+_WORKSPACE_DUP_SOURCE = """exact_duplicate_groups g JOIN exact_duplicate_members m ON m.group_id=g.id
+                          JOIN current_entries e ON e.id=m.entry_id"""
+_WORKSPACE_DUP_PREDICATE = "g.verified=1"
+_WORKSPACE_DUP_CANONICAL = "e.id=g.canonical_entry_id"
+
+
+def _attach_members(database, groups, source, predicate, canonical, params, member_limit, redact):
+    """Fill each group's ``members`` list with up to ``member_limit`` display paths, canonical first.
+
+    Bounded by construction: a window function ranks members per group and only the first
+    ``member_limit`` of each are read, so a group with millions of paths still yields a short list.
+    """
+    if not groups:
+        return
+    rows = database.iter_rows(
+        f"""WITH ranked AS (
+           SELECT g.id group_id,e.relative_path,e.absolute_path,e.nlink,
+                  {canonical} is_canonical,
+                  ROW_NUMBER() OVER (PARTITION BY g.id ORDER BY
+                      ({canonical}) DESC,e.relative_path,e.id) pos
+           FROM {source}
+           WHERE g.id IN (SELECT value FROM json_each(?)) AND {predicate})
+           SELECT * FROM ranked WHERE pos<=? ORDER BY group_id,pos""",
+        (json.dumps(list(groups)), *params, member_limit),
+    )
+    for row in rows:
+        groups[row["group_id"]]["members"].append({
+            "relative_path": row["relative_path"],
+            "absolute_path": display_path(row["absolute_path"], row["relative_path"], redact),
+            "is_canonical": row["is_canonical"], "hard_link": (row["nlink"] or 0) > 1,
+        })
+
+
+def _ranked_groups(database, scan_run_id, members: bool, limit: int):
+    """Top groups from the stored ranking for the workspace-wide report, or ``None`` to go live.
+
+    A one-off totals-only request (``members=False``) never builds a ranking, and a database object
+    that cannot write (the dashboard's read-only view) cannot either; both use the live aggregate.
+    """
+    from .duplicate_ranking import build_ranking, current_state, page
+
+    if scan_run_id is not None or not hasattr(database, "connect"):
+        return None
+    state = current_state(database)
+    if state is None:
+        if not members:
+            return None
+        state = build_ranking(database)
+    rows = page(database, state, limit if members else 1)
+    for row in rows:
+        row["total_groups"] = state["total_groups"]
+        row["total_bytes"] = state["total_redundant_bytes"]
+    return rows
+
+
+def build_duplicates_context(database, config, *, scan_run_id=None, members=True) -> dict:
+    """Rank physical identities once, then fetch the displayed groups in one batch."""
     redact = redacts_paths(config)
-    groups = []
-    for group in database.iter_rows(
-        "SELECT id,full_hash,size_bytes,member_count,canonical_entry_id FROM current_exact_duplicate_groups ORDER BY size_bytes*(member_count-1) DESC LIMIT 500"
-    ):
-        members = [
-            {
-                "relative_path": row["relative_path"],
-                "absolute_path": display_path(row["absolute_path"], row["relative_path"], redact),
-                "is_canonical": row["is_canonical"],
-            }
-            for row in database.fetch_all(
-                """SELECT e.relative_path,e.absolute_path,
-                          CASE WHEN m.entry_id=g.canonical_entry_id THEN 1 ELSE 0 END is_canonical
-                   FROM current_exact_duplicate_members m
-                   JOIN current_exact_duplicate_groups g ON g.id=m.group_id
-                   JOIN current_entries e ON e.id=m.entry_id
-                   WHERE m.group_id=? ORDER BY is_canonical DESC,e.relative_path""",
-                (group["id"],),
-            )
-        ]
-        groups.append(
-            {
-                "hash": group["full_hash"][:16],
-                "size_bytes": group["size_bytes"],
-                "member_count": group["member_count"],
-                "redundant_bytes": group["size_bytes"] * (group["member_count"] - 1),
-                "members": members,
-            }
+    limit = 500
+    member_limit = 100
+    # A standalone search has no authority to replace workspace-wide groups
+    # or canonical decisions. Its report reads this scan's verified links directly.
+    if scan_run_id is None:
+        source = _WORKSPACE_DUP_SOURCE
+        predicate = _WORKSPACE_DUP_PREDICATE
+        canonical = _WORKSPACE_DUP_CANONICAL
+    else:
+        source = """content_objects g JOIN entry_content_links m ON m.content_object_id=g.id
+                    JOIN filesystem_entries e ON e.id=m.entry_id"""
+        predicate = """e.scan_run_id=? AND e.entry_type='file' AND e.scan_status='OK'
+                       AND m.link_status='VERIFIED' AND m.hash_verified=1 AND m.size_verified=1"""
+        canonical = "0"
+    params = () if scan_run_id is None else (scan_run_id,)
+    selected = _ranked_groups(database, scan_run_id, members, limit)
+    if selected is None:
+        selected = database.fetch_all(
+            f"""WITH grouped AS (
+                   SELECT g.id,g.full_hash,g.size_bytes,COUNT(*) member_count,
+                          COUNT(DISTINCT CASE WHEN e.device_id IS NOT NULL AND e.inode_or_file_id IS NOT NULL
+                                THEN e.device_id || ':' || e.inode_or_file_id ELSE 'entry:' || e.id END) physical
+                   FROM {source} WHERE {predicate}
+                   GROUP BY g.id HAVING COUNT(*)>=2)
+                SELECT *,size_bytes*(physical-1) redundant_bytes,COUNT(*) OVER () total_groups,
+                       SUM(size_bytes*(physical-1)) OVER () total_bytes
+                FROM grouped ORDER BY redundant_bytes DESC,full_hash,id LIMIT ?""",
+            (*params, limit if members else 1),
         )
-    return {"title": "Exact duplicates", "groups": groups}
+    groups = {r["id"]: dict(r, hash=r["full_hash"][:16], members=[]) for r in selected}
+    if members:
+        _attach_members(database, groups, source, predicate, canonical, params, member_limit, redact)
+    return {
+        "title": "Exact duplicates", "groups": list(groups.values()),
+        "total_groups": selected[0]["total_groups"] if selected else 0,
+        "total_redundant_bytes": selected[0]["total_bytes"] if selected else 0,
+        "scan_run_id": scan_run_id,
+    }
+
+
+def duplicates_page(
+    database,
+    config,
+    *,
+    after: tuple[int, str, int] | None = None,
+    limit: int = 500,
+    member_limit: int = 100,
+) -> dict:
+    """One page of the workspace-wide exact-duplicate ranking, addressed by a composite cursor.
+
+    The ranking is a disposable cache (:mod:`.duplicate_ranking`). It is rebuilt on demand and
+    invalidated whenever a source's current scan run or the group-publication generation changes, so
+    ``validity_key`` is returned with every page: a caller holding a cursor across such a change sees
+    the key move and re-pages from the top rather than silently seeking into a different ranking.
+
+    ``after`` is the ``(redundant_bytes, full_hash, group_id)`` cursor of the last row already seen —
+    the previous page's ``next_cursor``, or ``None`` for the first page. ``total_groups`` and
+    ``total_redundant_bytes`` are the whole ranking's, not the page's. Member paths are bounded to
+    ``member_limit`` per group and redacted per the report config. ``next_cursor`` is ``None`` once a
+    short page signals the end.
+
+    A read-only view cannot persist a ranking, so it pages the live aggregate instead (same order and
+    cursor shape, totals recomputed per page); ``validity_key`` and ``generation`` are then ``None``.
+    """
+    from .duplicate_ranking import build_ranking, current_state, cursor_of, live_page, page
+
+    redact = redacts_paths(config)
+    if hasattr(database, "connect"):
+        state = current_state(database) or build_ranking(database)
+        rows = page(database, state, limit, after)
+        totals = (state["total_groups"], state["total_redundant_bytes"])
+        validity_key, generation = state["validity_key"], state["generation"]
+    else:
+        rows, live_totals = live_page(database, limit, after)
+        totals = (live_totals["total_groups"], live_totals["total_redundant_bytes"])
+        validity_key, generation = None, None
+    groups = {r["id"]: dict(r, hash=r["full_hash"][:16], members=[]) for r in rows}
+    _attach_members(
+        database, groups, _WORKSPACE_DUP_SOURCE, _WORKSPACE_DUP_PREDICATE,
+        _WORKSPACE_DUP_CANONICAL, (), member_limit, redact,
+    )
+    return {
+        "title": "Exact duplicates",
+        "groups": list(groups.values()),
+        "total_groups": totals[0],
+        "total_redundant_bytes": totals[1],
+        "validity_key": validity_key,
+        "generation": generation,
+        "next_cursor": cursor_of(rows[-1]) if len(rows) == limit else None,
+        "scan_run_id": None,
+    }
 
 
 def build_directory_overlap_context(database, config) -> dict:

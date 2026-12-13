@@ -12,7 +12,7 @@ from ..hashing import (
 
 class PythonBackend:
     def capabilities(self):
-        return {"backend": "python", "protocol_version": "1", "operations": ["capabilities", "scan", "quick_hash", "full_hash", "identity_hash", "chunk_file", "aggregate_directories", "verify_manifest", "copy_and_verify"]}
+        return {"backend": "python", "protocol_version": "1", "operations": ["capabilities", "scan", "quick_hash", "full_hash", "identity_hash", "identity_many", "chunk_file", "aggregate_directories", "verify_manifest", "copy_and_verify"]}
 
     def chunk_file(
         self,
@@ -74,6 +74,28 @@ class PythonBackend:
             "stable": full.stable and quick.stable,
             "error": full.error or quick.error,
         }
+
+    def identity_many(
+        self,
+        items: list[dict[str, Any]],
+        algorithm: str = "blake3",
+        block_size: int = 8_388_608,
+        quick_chunk_size: int = 1_048_576,
+        middle_samples: int = 2,
+    ) -> dict[str, Any]:
+        """Reference for the batched request: one independent, id-tagged reply per item, in order."""
+        results = []
+        for item in items:
+            try:
+                reply = self.identity_hash(
+                    str(item["path"]), algorithm, block_size, quick_chunk_size, middle_samples
+                )
+            except OSError as exc:
+                reply = {"status": "error", "error": str(exc), "stable": False, "size_bytes": 0,
+                         "bytes_read": 0, "full_hash": None, "quick_hash": None}
+            reply["id"] = item.get("id")
+            results.append(reply)
+        return {"status": "ok", "count": len(results), "results": results}
 
     def scan(self, path: str) -> dict[str, Any]:
         root = Path(path)

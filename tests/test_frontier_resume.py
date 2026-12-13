@@ -56,10 +56,12 @@ def test_resume_continues_from_the_frontier(config, database, tmp_path, monkeypa
         return real_read(directory, sort_limit)
 
     monkeypatch.setattr(DriveScanner, "_read_directory", staticmethod(counting_read_resume))
-    DriveScanner(database, config).scan(root, resume=True, incremental=False)
+    counts = DriveScanner(database, config).scan(root, resume=True, incremental=False)
 
-    # The full inventory is complete — the returned counter reflects only what *this* pass walked,
-    # which is the point: the directories finished before the interruption were not re-walked.
+    assert counts["files"] == 120
+    assert counts["dirs"] == 12
+    assert counts["bytes"] == sum(f.stat().st_size for f in root.rglob("*.txt"))
+    assert database.fetch_one("SELECT files_seen FROM scan_runs")["files_seen"] == 120
     total = database.fetch_one(
         "SELECT COUNT(*) n FROM filesystem_entries WHERE entry_type='file'"
     )["n"]

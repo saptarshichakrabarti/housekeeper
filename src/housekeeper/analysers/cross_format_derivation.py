@@ -26,14 +26,16 @@ def _ensure_hashed(database, config, scope) -> None:
     marks = ",".join("?" for _ in suffixes)
     entry_sql, scope_params = scope.entry_id_sql()
     stream = stream_identity_candidates(
-        database.reader(),
+        database,
         f"""SELECT e.id,e.scan_run_id,e.absolute_path,e.device_id,e.inode_or_file_id,e.nlink
             FROM filesystem_entries e LEFT JOIN entry_content_links l ON l.entry_id=e.id
             WHERE e.entry_type='file' AND l.entry_id IS NULL AND lower(e.suffix) IN ({marks})
-            AND e.id IN ({entry_sql}){{keyset}}""",
+            AND e.id IN ({entry_sql})""",
         (*suffixes, *scope_params),
     )
-    ensure_content_identity(database, config, stream, progress_phase="hashing derivations")
+    ensure_content_identity(
+        database, config, stream, scan_run_id=scope.single_run_id, progress_phase="hashing derivations"
+    )
 
 
 def run_cross_format_derivation_analysis(database, config, scope=None, job_id=None) -> dict[str, int]:

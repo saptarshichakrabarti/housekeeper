@@ -8,7 +8,7 @@
     <dt>Hash status</dt><dd>{{ entry.hash_status or '' }}</dd>
   </dl>
   <h3>Analysis artifacts</h3>
-  <ul>{% for artifact in artifacts %}<li>{{ artifact.analyser_name }} {{ artifact.status }} — {{ artifact.completed_at | relativetime }}</li>{% else %}<li>No analysis artifacts yet{% if has_run_page %} — run an analyser from the <a href="/control">Run page</a>{% endif %}.</li>{% endfor %}</ul>
+  <ul>{% for artifact in artifacts %}<li>{{ artifact.analyser_name }} {{ artifact.status }} — {{ artifact.completed_at | relativetime }}</li>{% else %}<li>No analysis artifacts yet{% if has_run_page %} — run an analyser from <a href="/control">Scan &amp; analyse</a>{% endif %}.</li>{% endfor %}</ul>
   <h3>Record a decision</h3>
   {% if read_only %}
   <p class="empty-state">Dashboard is read-only; decisions are recorded from the CLI.</p>
@@ -24,6 +24,7 @@
     <label>Decision <select name="decision"><option>DEFER</option><option>MARK_KEEP</option><option>MARK_PROTECTED</option><option>NEEDS_MORE_ANALYSIS</option><option>APPROVE_FOR_REVIEW</option><option>REJECT_RECOMMENDATION</option></select></label>
     <label>Note <input name="note" maxlength="2000"></label>
     <button type="submit">Record decision</button>
+    <p class="hint">Approvals only save review decisions; file movement happens later via CLI manifest from <a href="/manifests">Manifest center</a>.</p>
   </form>
   {% endif %}
 </section>

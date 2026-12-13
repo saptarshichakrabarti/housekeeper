@@ -8,6 +8,7 @@ import pytest
 from housekeeper.analysers.exact_duplicates import run_exact_duplicate_analysis
 from housekeeper.hashing import compute_full_hash
 from housekeeper.models import ManifestEntry
+from housekeeper.policies import classify_all_entries
 from housekeeper.review_mover import move_approved_entries, validate_review_root
 from housekeeper.scanner import DriveScanner
 
@@ -34,6 +35,7 @@ def _triplicate(config, database, tmp_path):
         (root / name).write_bytes(b"identical-payload")
     DriveScanner(database, config).scan(root, incremental=False)
     run_exact_duplicate_analysis(database, config)
+    classify_all_entries(database, config)
     return root
 
 
@@ -153,3 +155,114 @@ def test_a_manifest_from_the_wrong_algorithm_is_refused(config, database, tmp_pa
     ]
     with pytest.raises(ValueError, match="hash algorithm"):
         move_approved_entries(mislabelled, tmp_path / "review", database, dry_run=True, yes=True)
+
+
+def _approved_copies(database):
+    ids = {row["entry_id"] for row in database.fetch_all(
+        "SELECT entry_id FROM exact_duplicate_members WHERE is_canonical=0"
+    )}
+    return [e for e in _entries(database, ids) if e.approved]
+
+
+def test_rescan_cannot_supply_a_retired_keeper(config, database, tmp_path):
+    root = _triplicate(config, database, tmp_path)
+    old = _approved_copies(database)
+    DriveScanner(database, config).scan(root)
+    run_exact_duplicate_analysis(database, config)
+    classify_all_entries(database, config)
+    with pytest.raises(ValueError, match="current inventory"):
+        move_approved_entries(old, tmp_path / "review", database, dry_run=True)
+    ids = {r["id"] for r in database.fetch_all("SELECT id FROM current_entries")}
+    current = [e for e in _entries(database, ids) if e.approved]
+    assert len(current) == 3
+    with pytest.raises(ValueError, match="last verified copy"):
+        move_approved_entries(current, tmp_path / "review", database, dry_run=True)
+
+
+def test_lost_or_changed_keeper_blocks_entire_set(config, database, tmp_path):
+    root = _triplicate(config, database, tmp_path)
+    approved = _approved_copies(database)
+    keeper, = [p for p in root.iterdir() if str(p) not in {e.source_path for e in approved}]
+    keeper.write_bytes(b"X" * keeper.stat().st_size)
+    with pytest.raises(ValueError, match="last verified copy"):
+        move_approved_entries(approved, tmp_path / "review", database, yes=True)
+    assert len(list(root.iterdir())) == 3
+    keeper.unlink()
+    with pytest.raises(ValueError, match="last verified copy"):
+        move_approved_entries(approved, tmp_path / "review", database, dry_run=True)
+
+
+def test_hard_link_created_after_approval(config, database, tmp_path):
+    _triplicate(config, database, tmp_path)
+    entry = _approved_copies(database)[0]
+    (tmp_path / "alias").hardlink_to(entry.source_path)
+    with pytest.raises(ValueError, match="hard-linked"):
+        move_approved_entries([entry], tmp_path / "review", database, yes=True)
+
+
+def test_json_string_false_cannot_approve(tmp_path):
+    from housekeeper.manifests import load_manifest
+
+    manifest = tmp_path / "unsafe.jsonl"
+    manifest.write_text('{"approved":"false"}')
+    with pytest.raises(ValueError, match="true or false"):
+        load_manifest(manifest)
+
+
+def test_verified_link_and_classification_required(config, database, tmp_path):
+    _triplicate(config, database, tmp_path)
+    entry = _approved_copies(database)[0]
+    with pytest.raises(ValueError, match="classification"):
+        move_approved_entries([replace(entry, classification="KEEP")], tmp_path / "review", database, yes=True)
+    database.execute("UPDATE entry_content_links SET hash_verified=0 WHERE entry_id=?", (entry.entry_id,))
+    database.connect().commit()
+    with pytest.raises(ValueError, match="unverified"):
+        move_approved_entries([entry], tmp_path / "review", database, yes=True)
+
+
+def test_replacement_during_transfer_survives(config, database, tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    _triplicate(config, database, tmp_path)
+    entry = _approved_copies(database)[0]
+    source = Path(entry.source_path)
+    link = os.link
+
+    def replace_before_remove(*args, **kwargs):
+        link(*args, **kwargs)
+        source.unlink()
+        source.write_bytes(b"new content")
+
+    monkeypatch.setattr(os, "link", replace_before_remove)
+    tx = move_approved_entries([entry], tmp_path / "review", database, yes=True)
+    assert json.loads(tx.read_text())["status"] == "FAILED"
+    assert source.read_bytes() == b"new content"
+    assert (tmp_path / "review" / entry.relative_path).read_bytes() == b"identical-payload"
+
+
+def test_interrupted_batch_keeps_prior_transaction(config, database, tmp_path, monkeypatch):
+    from housekeeper import review_mover
+    from housekeeper.restore import restore_transaction
+
+    _triplicate(config, database, tmp_path)
+    approved = _approved_copies(database)
+    transfer = review_mover.verified_transfer
+
+    def interrupted(source, *args):
+        if str(source) == approved[1].source_path:
+            raise KeyboardInterrupt
+        transfer(source, *args)
+
+    monkeypatch.setattr(review_mover, "verified_transfer", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        move_approved_entries(approved, tmp_path / "review", database, yes=True)
+    rows = database.fetch_all("SELECT * FROM move_transactions ORDER BY id")
+    assert [r["status"] for r in rows] == ["MOVED", "PLANNED"]
+    tx = database.path.parent / "manifests" / (rows[0]["transaction_run_id"] + ".jsonl")
+    assert json.loads(tx.read_text())["status"] == "MOVED"
+    source = tmp_path / "src" / approved[0].relative_path
+    source.symlink_to(tmp_path / "missing")
+    assert restore_transaction(tx, yes=True)[0]["restore_status"] == "UNSAFE_DESTINATION"
+    assert source.is_symlink()
+    assert not (tmp_path / "missing").exists()

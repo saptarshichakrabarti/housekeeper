@@ -1,1 +1,18 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{{ title }}</title><style>body{font:16px system-ui;max-width:1100px;margin:2rem auto}code{font-family:monospace}table{border-collapse:collapse}td,th{padding:.35rem .7rem;border:1px solid #ccc}</style></head><body>{% block content %}{% endblock %}</body></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Housekeeper — {{ title }}</title>
+<style>
+  :root { color-scheme: light dark; --ink: #10151e; --page: #edf1f6; --surface: rgba(255,255,255,.78); --accent: rgba(96,165,250,.4); }
+  @media (prefers-color-scheme: dark) { :root { --ink: #ebf0f7; --page: #0e1218; --surface: rgba(22,28,39,.78); --accent: rgba(59,130,246,.34); } }
+  body { font: 400 15px/1.55 "Space Grotesk", ui-sans-serif, system-ui, sans-serif; color: var(--ink); background: var(--page); max-width: 1140px; margin: 1.5rem auto; padding: 0 1rem; }
+  h1 { display: inline-block; padding: .15em .45em; background: var(--accent); border: 1.5px solid var(--ink); border-radius: 8px; letter-spacing: -.03em; }
+  code { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: .88em; }
+  table { border-collapse: collapse; width: 100%; background: var(--surface); border: 2px solid var(--ink); border-radius: 12px; box-shadow: 3px 3px 0 0 var(--ink); overflow: hidden; }
+  td, th { padding: .45rem .7rem; border-bottom: 1px solid rgba(128,128,128,.25); text-align: left; }
+</style>
+</head>
+<body>{% block content %}{% endblock %}</body>
+</html>

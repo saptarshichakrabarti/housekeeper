@@ -195,3 +195,23 @@ def test_a_stage_that_did_not_finish_is_never_reused(tmp_path):
     skipped = _skipped(_run(database, config, root))
     assert "image-similarity" not in skipped
     assert skipped == set(REUSABLE_STAGES) - {"image-similarity"}
+
+
+def test_exact_only_pass_does_not_hide_unparsed_content(tmp_path):
+    from housekeeper.analysers.exact_duplicates import find_duplicates
+
+    root = _drive(tmp_path)
+    database, config = _fresh(tmp_path)
+    _run(database, config, root)
+    new = root / "new.txt"
+    new.write_text("a new unique file with a different size")
+    find_duplicates(database, config, root, report=False, verify=True)
+    again = _run(database, config, root)
+    assert not again["changed_only"]
+    assert "content-analysis" not in _skipped(again)
+    assert database.fetch_one(
+        """SELECT 1 FROM current_entries e JOIN entry_content_links l ON l.entry_id=e.id
+           JOIN analysis_artifacts a ON a.content_object_id=l.content_object_id
+           WHERE e.name='new.txt' AND a.status='COMPLETED'"""
+    )
+    assert _skipped(_run(database, config, root)) == set(REUSABLE_STAGES)

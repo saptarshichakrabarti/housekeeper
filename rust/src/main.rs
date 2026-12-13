@@ -14,15 +14,76 @@
 //!   file anyway (`size <= (samples + 2) * chunk`), and sorts and deduplicates the offsets. This
 //!   did neither, so every small file's quick hash disagreed with Python's.
 //! * **Buffer allocated inside the offsets loop** — a 1 MiB allocation per sample.
+//!
+//! A second, independent capability is directory enumeration: `readdir_open` / `readdir_next` /
+//! `readdir_close` stream a directory's entry names in bounded chunks, carrying raw (possibly
+//! non-UTF-8) bytes hex-encoded so nothing is lost or skipped. It is advertised in `capabilities`
+//! and negotiated by the caller, which otherwise falls back to Python's `os.scandir`.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha512};
-use std::fs::File;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, ReadDir};
 use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::Path;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Raw bytes of a directory entry's name.
+///
+/// On Unix a filename is an arbitrary byte string (no NUL, no `/`) that need not be valid UTF-8, so
+/// JSON — which carries only UTF-8 text — cannot transport it directly. The readdir stream therefore
+/// `hex()`-encodes these exact bytes; the Python caller reverses that with `bytes.fromhex` followed
+/// by `os.fsdecode`, reconstructing the same surrogate-escaped `str` that `os.scandir` would have
+/// produced for the entry. Nothing is lost and nothing is silently dropped for being non-UTF-8.
+#[cfg(unix)]
+fn name_bytes(name: &OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    name.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn name_bytes(name: &OsStr) -> Vec<u8> {
+    // On Windows a name containing unpaired surrogates cannot survive this path losslessly. Such
+    // names are rare, and on the non-Unix platforms this prototype does not target the Python caller
+    // never negotiates the native backend in the first place (it falls back to `os.scandir`).
+    name.to_string_lossy().into_owned().into_bytes()
+}
+
+/// Decode a lowercase/uppercase hex string back to its exact bytes. Used for the directory path, so
+/// a non-UTF-8 parent directory can be addressed without forcing its bytes through a JSON string.
+fn unhex(text: &str) -> Result<Vec<u8>, String> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("odd-length hex".to_string());
+    }
+    let nibble = |c: u8| -> Result<u8, String> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            other => Err(format!("invalid hex digit: {other:#04x}")),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn osstring_from_bytes(bytes: Vec<u8>) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(bytes)
+}
+
+#[cfg(not(unix))]
+fn osstring_from_bytes(bytes: Vec<u8>) -> OsString {
+    OsString::from(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Fill `buf` until it holds `want` bytes or the file ends. Mirrors Python's `read(n)`.
@@ -653,6 +714,11 @@ fn respond(request_id: &str, body: Value) {
 
 fn main() {
     let stdin = io::stdin();
+    // Live directory iterators, keyed by the handle string handed to the caller. Bounded by the
+    // caller's open/close discipline; all of them are dropped — freeing the OS directory handles —
+    // when this loop sees EOF, i.e. when the caller's pipe closes or its process dies.
+    let mut readdir_handles: HashMap<String, ReadDir> = HashMap::new();
+    let mut next_readdir_handle: u64 = 0;
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(value) => value,
@@ -677,7 +743,7 @@ fn main() {
         match request["operation"].as_str().unwrap_or("") {
             "capabilities" => respond(
                 request_id,
-                json!({"status":"ok","capabilities":{"backend":"rust","protocol_version":"1","operations":["capabilities","full_hash","quick_hash","identity_hash","chunk_file"]}}),
+                json!({"status":"ok","capabilities":{"backend":"rust","protocol_version":"1","operations":["capabilities","full_hash","quick_hash","identity_hash","identity_many","chunk_file","readdir_open","readdir_next","readdir_close"],"identity_many":{"max_items":1024},"readdir":{"streamed":true,"encoding":"hex"}}}),
             ),
             "full_hash" => {
                 let path = args["path"].as_str().unwrap_or("");
@@ -709,6 +775,33 @@ fn main() {
                     Err(error) => respond(request_id, json!({"status":"error","error":error})),
                 }
             }
+            "identity_many" => {
+                // One request, many small files. Every item is answered independently and in
+                // request order, tagged with the caller's id, so one unreadable file never costs
+                // the others and a reply can be correlated without relying on position alone.
+                let algorithm = args["algorithm"].as_str().unwrap_or("blake3");
+                let block = args["block_size"].as_u64().unwrap_or(8_388_608) as usize;
+                let chunk = args["quick_chunk_size"].as_u64().unwrap_or(1_048_576) as usize;
+                let samples = args["middle_samples"].as_u64().unwrap_or(2) as usize;
+                let items = args["items"].as_array().cloned().unwrap_or_default();
+                let results: Vec<Value> = items
+                    .iter()
+                    .map(|item| {
+                        let id = item["id"].clone();
+                        let path = item["path"].as_str().unwrap_or("");
+                        let mut reply = match identity_hash(Path::new(path), algorithm, block, chunk, samples) {
+                            Ok(result) => identity_reply(result),
+                            Err(error) => json!({"status":"error","error":error,"stable":false,"size_bytes":0,"bytes_read":0,"full_hash":Value::Null,"quick_hash":Value::Null}),
+                        };
+                        reply["id"] = id;
+                        reply
+                    })
+                    .collect();
+                respond(
+                    request_id,
+                    json!({"status":"ok","count":results.len(),"results":results}),
+                );
+            }
             "chunk_file" => {
                 let path = args["path"].as_str().unwrap_or("");
                 let minimum = args["minimum_chunk_size"].as_u64().unwrap_or(16_384);
@@ -734,6 +827,95 @@ fn main() {
                     }
                     Err(error) => respond(request_id, json!({"status":"error","error":error})),
                 }
+            }
+            "readdir_open" => {
+                // Prefer the lossless hex path (so a non-UTF-8 directory name survives), but accept
+                // a plain UTF-8 `path` too, which keeps the operation usable by hand.
+                let path: OsString = match args["path_hex"].as_str() {
+                    Some(encoded) => match unhex(encoded) {
+                        Ok(bytes) => osstring_from_bytes(bytes),
+                        Err(error) => {
+                            respond(
+                                request_id,
+                                json!({"status":"error","error":format!("bad path_hex: {error}")}),
+                            );
+                            continue;
+                        }
+                    },
+                    None => OsString::from(args["path"].as_str().unwrap_or("")),
+                };
+                match std::fs::read_dir(Path::new(&path)) {
+                    Ok(iterator) => {
+                        next_readdir_handle += 1;
+                        let handle = next_readdir_handle.to_string();
+                        readdir_handles.insert(handle.clone(), iterator);
+                        respond(request_id, json!({"status":"ok","handle":handle}));
+                    }
+                    // A directory that cannot be opened is reported with its errno so the caller can
+                    // raise the same OSError `os.scandir` would have — it is never reported as empty.
+                    Err(error) => respond(
+                        request_id,
+                        json!({"status":"error","error":error.to_string(),"errno":error.raw_os_error()}),
+                    ),
+                }
+            }
+            "readdir_next" => {
+                let handle = args["handle"].as_str().unwrap_or("").to_string();
+                // Bound the reply: at most `chunk_size` names per round-trip, so a directory with
+                // millions of entries streams in fixed-size pieces instead of being materialised.
+                let chunk = args["chunk_size"].as_u64().unwrap_or(1024).max(1);
+                match readdir_handles.get_mut(&handle) {
+                    None => respond(
+                        request_id,
+                        json!({"status":"error","error":format!("unknown readdir handle: {handle}")}),
+                    ),
+                    Some(iterator) => {
+                        let mut names: Vec<String> = Vec::new();
+                        let mut done = false;
+                        let mut failure: Option<(String, Option<i32>)> = None;
+                        for _ in 0..chunk {
+                            match iterator.next() {
+                                None => {
+                                    done = true;
+                                    break;
+                                }
+                                Some(Ok(entry)) => names.push(hex(&name_bytes(&entry.file_name()))),
+                                // A per-entry readdir error is surfaced, never skipped: a silently
+                                // dropped entry is a file missing from the inventory. The stream is
+                                // abandoned so it cannot be resumed across the gap.
+                                Some(Err(error)) => {
+                                    failure = Some((error.to_string(), error.raw_os_error()));
+                                    break;
+                                }
+                            }
+                        }
+                        match failure {
+                            Some((error, errno)) => {
+                                readdir_handles.remove(&handle);
+                                respond(
+                                    request_id,
+                                    json!({"status":"error","error":error,"errno":errno}),
+                                );
+                            }
+                            None => {
+                                if done {
+                                    readdir_handles.remove(&handle);
+                                }
+                                respond(
+                                    request_id,
+                                    json!({"status":"ok","names_hex":names,"done":done}),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "readdir_close" => {
+                let handle = args["handle"].as_str().unwrap_or("");
+                // Idempotent: closing a finished, cancelled, or never-opened handle is an ok no-op,
+                // so the caller's cleanup path (including cancellation mid-stream) is always safe.
+                let closed = readdir_handles.remove(handle).is_some();
+                respond(request_id, json!({"status":"ok","closed":closed}));
             }
             operation => respond(
                 request_id,

@@ -1,4 +1,4 @@
-<p>Verified exact-content groups, ordered by reclaimable space. Results are read-only; nothing here moves data.</p>
+<p>Verified exact-content groups, ordered by reclaimable space. Results are read-only; nothing here moves data. Need to triage in bulk? Start with <a href="/wizard">Guided duplicate review</a>.</p>
 <form class="sort-control" action="/duplicates" method="get" hx-get="/duplicates" hx-target="main" hx-select="main" hx-swap="outerHTML" hx-push-url="true">
   <label>Sort by
     <select name="sort" data-auto-submit>
@@ -7,8 +7,15 @@
       <option value="size"{% if sort == 'size' %} selected{% endif %}>File size</option>
     </select>
   </label>
+  {% if limit is defined and default_limit is defined and limit != default_limit %}<input type="hidden" name="limit" value="{{ limit }}">{% endif %}
   <noscript><button type="submit">Sort</button></noscript>
 </form>
+{% if cursor_error %}
+<div class="card card--held" role="alert">
+  <p>{{ cursor_error }}</p>
+  <p><a class="table-action" href="{{ first_url }}">Back to first</a></p>
+</div>
+{% else %}
 <div id="detail-backdrop" class="detail-backdrop" hidden></div>
 <aside id="detail-panel" class="detail-panel" aria-hidden="true" aria-label="Duplicate group details">
   <div class="detail-panel-head"><button type="button" class="detail-panel-close" aria-label="Close details">Close ×</button></div>
@@ -22,5 +29,12 @@
     <td><code title="{{ group.full_hash }}">{{ group.full_hash[:12] }}…</code> <button class="copy-button" type="button" data-copy="{{ group.full_hash }}" aria-label="Copy full hash">Copy</button></td>
     <td>{{ group.member_count | thousands }}{% if group.distinct_inode_count is defined and group.distinct_inode_count < group.member_count %}<span class="hint"> · {{ group.distinct_inode_count | thousands }} inode{{ 's' if group.distinct_inode_count != 1 }}</span>{% endif %}</td><td>{{ group.size_bytes | filesizeformat }}</td><td><strong>{{ group.reclaimable_bytes | filesizeformat }}</strong></td>
     <td>{{ group.canonical_entry_id | thousands }}</td><td><button hx-get="/fragments/duplicates/{{ group.id }}" hx-target="#detail-drawer">Compare</button></td>
-  </tr>{% else %}<tr><td class="empty-state" colspan="8">No duplicates yet{% if has_run_page %} — run analyse → exact-duplicates from the <a href="/control">Run page</a>{% endif %}.</td></tr>{% endfor %}</tbody>
+  </tr>{% else %}<tr><td class="empty-state" colspan="8">{% if is_paged %}No more duplicate groups on this page — <a href="{{ first_url }}">Back to first</a>.{% else %}No duplicates yet{% if has_run_page %} — run analyse → exact-duplicates from <a href="/control">Scan &amp; analyse</a>{% endif %}.{% endif %}</td></tr>{% endfor %}</tbody>
 </table></div>
+{% if is_paged or next_url %}
+<nav class="controls" aria-label="Duplicate group pagination">
+  {% if is_paged %}<a class="table-action" href="{{ first_url }}">Back to first</a>{% endif %}
+  {% if next_url %}<a class="table-action" href="{{ next_url }}">Next groups</a>{% endif %}
+</nav>
+{% endif %}
+{% endif %}

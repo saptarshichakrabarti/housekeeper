@@ -84,7 +84,7 @@ def _approvable(database: Database, entry_ids: list[int]) -> dict[int, str]:
         return {}
     marks = ",".join("?" for _ in entry_ids)
     rows = database.fetch_all(
-        f"""SELECT e.id,e.entry_type,e.scan_status,s.full_hash,s.hash_status,c.classification
+        f"""SELECT e.id,e.entry_type,e.scan_status,e.nlink,s.full_hash,s.hash_status,c.classification
             FROM filesystem_entries e
             LEFT JOIN file_signatures s ON s.entry_id=e.id
             LEFT JOIN classifications c ON c.entry_id=e.id
@@ -95,6 +95,8 @@ def _approvable(database: Database, entry_ids: list[int]) -> dict[int, str]:
     for row in rows:
         if row["entry_type"] != "file" or row["scan_status"] == "ERROR":
             problems[int(row["id"])] = "not a readable file"
+        elif (row["nlink"] or 0) > 1:
+            problems[int(row["id"])] = "hard-linked file"
         elif not row["full_hash"] or row["hash_status"] not in {"OK", "VERIFIED"}:
             problems[int(row["id"])] = "no verified full hash"
         elif row["classification"] in {"PROTECTED", "ERROR", "UNKNOWN"}:

@@ -34,7 +34,18 @@ def snapshot_token(database, scan_run_id: int) -> str:
     The newest completed run of this source that recorded a change — the run whose content this
     snapshot still equals — falling back to the source's first run when no change was ever recorded
     (a source scanned once and rescanned unchanged).
+
+    When the opt-in delta shadow (PR 6) has a validated live generation for this run, its generation
+    token is preferred: it is monotonic and advances only on an actual change, so it reuses stages
+    across an unchanged rescan exactly as the legacy derivation below does, keyed to the change-
+    proportional store rather than to run-id arithmetic. Absent or unvalidated — the common case, and
+    every case with the feature off — the legacy derivation is authoritative and unchanged.
     """
+    from .delta.live import live_snapshot_token
+
+    live = live_snapshot_token(database, scan_run_id)
+    if live is not None:
+        return live
     row = database.fetch_one(
         """SELECT COALESCE(
              (SELECT MAX(ch.scan_run_id) FROM scan_entry_changes ch

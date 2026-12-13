@@ -18,6 +18,9 @@ from contextlib import contextmanager
 _counts: Counter[str] = Counter()
 _lock = threading.Lock()
 _recording = False
+# Named substring matchers over the traced SQL text, so a benchmark can count one statement shape
+# (for example per-path content-id SELECTs) without the production code knowing about it.
+_patterns: dict[str, str] = {}
 # Open connections, tracked weakly so a recording block can attach a trace to connections that
 # already existed without keeping a closed database's file handle alive.
 _connections: weakref.WeakSet[Connection] = weakref.WeakSet()
@@ -72,6 +75,9 @@ def _on_statement(sql: str) -> None:
         _counts["sql_statements"] += 1
         if sql.startswith("COMMIT"):
             _counts["commits"] += 1
+        for name, needle in _patterns.items():
+            if needle in sql:
+                _counts[name] += 1
 
 
 def _peak_rss_bytes() -> int:
@@ -91,13 +97,16 @@ def _trace(callback: object) -> None:
 
 
 @contextmanager
-def recording() -> Iterator[Counter[str]]:
+def recording(patterns: dict[str, str] | None = None) -> Iterator[Counter[str]]:
     """Collect counters for the duration of the block.
+
+    ``patterns`` maps a counter name to a substring; each traced statement containing it adds one.
 
     The yielded ``Counter`` stays valid after the block ends (``peak_rss_bytes`` is filled in on
     exit), so callers can run a workload and assert on it afterwards.
     """
-    global _recording, _counts
+    global _recording, _counts, _patterns
+    previous_patterns, _patterns = _patterns, dict(patterns or {})
     previous, _counts = _counts, Counter()
     result = _counts
     _recording = True
@@ -106,6 +115,7 @@ def recording() -> Iterator[Counter[str]]:
         yield result
     finally:
         _recording = False
+        _patterns = previous_patterns
         _trace(None)
         result["peak_rss_bytes"] = _peak_rss_bytes()
         _counts = previous

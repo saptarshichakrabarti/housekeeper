@@ -1,37 +1,46 @@
-// housekeeper dashboard theme switcher.
-// External file (CSP is script-src 'self'; inline scripts are blocked).
+// housekeeper dashboard theme switcher — Light / Dark Glass-Neobrutalism.
+// External file (CSP is default-src 'self'; inline scripts are blocked).
 // Persists the choice locally; no network, no telemetry.
 (function () {
   "use strict";
 
-  var THEMES = [
-    ["sober", "Sober"],
-    ["dark", "Sober Dark"],
-    ["hybrid", "Hybrid"],
-    ["hybrid-dark", "Hybrid Dark"],
-    ["hybrid-solar", "Hybrid Solarized"],
-    ["brutal", "Brutal"],
-  ];
   var STORAGE_KEY = "hk-dashboard-theme";
-  var DEFAULT = "sober";
+  var LEGACY_DARK = { dark: true, "hybrid-dark": true, "hybrid-solar": true };
+  var LEGACY_LIGHT = { light: true, sober: true, hybrid: true, brutal: true };
 
   function currentTheme() {
-    var saved;
+    var saved = null;
     try {
       saved = window.localStorage.getItem(STORAGE_KEY);
     } catch (e) {
-      saved = null; // storage may be unavailable; fall through to default
+      saved = null;
     }
-    for (var i = 0; i < THEMES.length; i++) {
-      if (THEMES[i][0] === saved) return saved;
+    if (saved && LEGACY_DARK[saved]) return "dark";
+    if (saved && LEGACY_LIGHT[saved]) return "light";
+    try {
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+        return "dark";
+      }
+    } catch (e) {
+      /* ignore matchMedia errors */
     }
-    return DEFAULT;
+    return "light";
+  }
+
+  function syncButtons(active) {
+    var buttons = document.querySelectorAll(".hk-theme-btn[data-theme-choice]");
+    for (var i = 0; i < buttons.length; i++) {
+      var isCurrent = buttons[i].getAttribute("data-theme-choice") === active;
+      buttons[i].setAttribute("aria-pressed", isCurrent ? "true" : "false");
+    }
   }
 
   function applyTheme(name) {
-    document.documentElement.setAttribute("data-theme", name);
+    var resolved = name === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", resolved);
+    syncButtons(resolved);
     try {
-      window.localStorage.setItem(STORAGE_KEY, name);
+      window.localStorage.setItem(STORAGE_KEY, resolved);
     } catch (e) {
       /* non-fatal: theme still applies for this page load */
     }
@@ -40,39 +49,40 @@
   function buildSwitcher(active) {
     var wrap = document.createElement("div");
     wrap.className = "hk-theme-switch";
+    wrap.setAttribute("role", "group");
+    wrap.setAttribute("aria-label", "Color theme");
 
-    var label = document.createElement("label");
-    label.setAttribute("for", "hk-theme-select");
-    label.textContent = "Theme";
-    wrap.appendChild(label);
-
-    var select = document.createElement("select");
-    select.id = "hk-theme-select";
-    for (var i = 0; i < THEMES.length; i++) {
-      var opt = document.createElement("option");
-      opt.value = THEMES[i][0];
-      opt.textContent = THEMES[i][1];
-      if (THEMES[i][0] === active) opt.selected = true;
-      select.appendChild(opt);
+    var choices = [
+      ["light", "Light"],
+      ["dark", "Dark"],
+    ];
+    for (var i = 0; i < choices.length; i++) {
+      (function (value, text) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "hk-theme-btn";
+        btn.setAttribute("data-theme-choice", value);
+        btn.setAttribute("aria-pressed", value === active ? "true" : "false");
+        btn.textContent = text;
+        btn.addEventListener("click", function () {
+          applyTheme(value);
+        });
+        wrap.appendChild(btn);
+      })(choices[i][0], choices[i][1]);
     }
-    select.addEventListener("change", function () {
-      applyTheme(select.value);
-    });
-    wrap.appendChild(select);
     return wrap;
   }
 
   function init() {
     var active = currentTheme();
-    applyTheme(active); // reassert in case attribute was absent
+    applyTheme(active);
 
-    var header = document.querySelector("header");
-    if (header && !document.getElementById("hk-theme-select")) {
-      header.appendChild(buildSwitcher(active));
+    var target = document.querySelector(".header-controls") || document.querySelector("header");
+    if (target && !target.querySelector(".hk-theme-switch")) {
+      target.appendChild(buildSwitcher(active));
     }
   }
 
-  // Apply the saved theme as early as this deferred script runs, then wire UI.
   applyTheme(currentTheme());
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", init);

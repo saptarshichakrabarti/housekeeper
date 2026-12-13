@@ -355,3 +355,13 @@ def test_a_snapshot_that_was_never_hashed_is_not_comparable(config, database, tm
     digest = _changes(database, config)
     assert digest["deltas"]["duplicate_groups"] is None
     assert "no verified content identity" in digest["duplicate_note"]
+
+
+def test_static_reports_use_glass_neobrutalist_shell_and_zero_js_theme_toggle(scanned):
+    database, config, _ = scanned
+    analyse_and_classify(database, config)
+    html = generate_report("summary", database, config).read_text(encoding="utf-8")
+    assert 'class="report-header"' in html
+    assert 'class="report-brand__wordmark">Housekeeper</strong>' in html
+    assert 'id="hk-theme-light"' in html and 'id="hk-theme-dark"' in html
+    assert "<script" not in html.lower()

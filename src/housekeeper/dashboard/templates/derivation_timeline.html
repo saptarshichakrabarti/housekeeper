@@ -1,16 +1,17 @@
 <p><a href="/derivations">&larr; All derivations</a></p>
-<h2>Derivation timeline for content object {{ content_object_id }}</h2>
-<p>Tier-6 contextual inference: each entry is a <em>likely</em> derivation ordered by the derived
+<h2>Derivation timeline for content object <span class="hk-highlight hk-highlight--cobalt">{{ content_object_id }}</span></h2>
+<p>Tier-6 contextual inference: each entry is a <strong>likely derivation</strong> ordered by the derived
 file's modified time. These are review candidates, never proof of redundancy.</p>
-<ol>
+<ol class="timeline-list">
   {% for item in items %}
-  <li>
-    <strong>{{ item.source.name }}</strong>
-    &rarr; <strong>{{ item.target.name }}</strong>
-    ({{ item.relationship_type }}, {{ item.evidence_tier }}, confidence {{ item.confidence }})
-    {% if item.gap_seconds is not none %}<br>modified {{ item.gap_seconds }}s apart{% endif %}
-    {% if item.target.modified_at %}<br>derived file modified {{ item.target.modified_at | relativetime }}{% endif %}
-    {% if item.explanation %}<br><small>{{ item.explanation }}</small>{% endif %}
+  <li class="card">
+    <div><strong>{{ item.source.name }}</strong> &rarr; <strong>{{ item.target.name }}</strong>
+    <span class="reason-badge">{{ item.relationship_type }}</span>
+    <span class="reason-badge">{{ item.evidence_tier }}</span>
+    <span class="reason-badge">confidence {{ item.confidence }}</span></div>
+    {% if item.gap_seconds is not none %}<div class="hint">modified {{ item.gap_seconds }}s apart</div>{% endif %}
+    {% if item.target.modified_at %}<div class="hint">derived file modified {{ item.target.modified_at | relativetime }}</div>{% endif %}
+    {% if item.explanation %}<small>{{ item.explanation }}</small>{% endif %}
   </li>
   {% endfor %}
 </ol>

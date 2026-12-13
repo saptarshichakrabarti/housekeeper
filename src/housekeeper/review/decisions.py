@@ -47,14 +47,15 @@ def record_decision(
         raise ValueError("unsupported review target type")
     if decision == "APPROVE_FOR_REVIEW" and target_type == "ENTRY":
         evidence = conn.execute(
-            """SELECT e.entry_type,e.scan_status,s.full_hash,s.hash_status,c.classification
-            FROM filesystem_entries e LEFT JOIN file_signatures s ON s.entry_id=e.id LEFT JOIN classifications c ON c.entry_id=e.id WHERE e.id=?""",
+            """SELECT e.entry_type,e.scan_status,e.nlink,s.full_hash,s.hash_status,c.classification
+            FROM current_entries e LEFT JOIN file_signatures s ON s.entry_id=e.id LEFT JOIN classifications c ON c.entry_id=e.id WHERE e.id=?""",
             (target_id,),
         ).fetchone()
         if (
             not evidence
             or evidence["entry_type"] != "file"
             or evidence["scan_status"] == "ERROR"
+            or (evidence["nlink"] or 0) > 1
             or not evidence["full_hash"]
             or evidence["hash_status"] not in {"OK", "VERIFIED"}
             or evidence["classification"] in {"PROTECTED", "ERROR", "UNKNOWN"}

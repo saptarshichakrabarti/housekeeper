@@ -1,7 +1,9 @@
 """Exact duplicate analysis using a size → verified-content funnel without large lists."""
 
+import os
 from collections.abc import Iterable, Mapping
-from typing import Any, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from ..config import AppConfig
 from ..core.identity import ensure_content_identity, stream_identity_candidates
@@ -9,6 +11,9 @@ from ..database import Database
 from ..jobs import check_cancelled, checkpoint, update_job
 from ..relationships import invalidate_relationships, upsert_relationship
 from .scope import AnalyserScope, resolve_scope
+
+if TYPE_CHECKING:
+    from .provisional import ProvisionalReporter
 
 ANALYSER_NAME = "exact_duplicates"
 ANALYSER_VERSION = "3"
@@ -19,55 +24,101 @@ def _ensure_candidate_links(
     config: AppConfig,
     scope: AnalyserScope,
     job_id: int | None = None,
-) -> None:
+    *,
+    allow_sampling: bool = False,
+    reporter: "ProvisionalReporter | None" = None,
+) -> dict[str, Any]:
     """Hash only sizes with more than one occurrence when no verified link exists yet.
+
+    ``allow_sampling`` (standalone exact search only) lets the optional, off-by-default sample
+    planner spare large files whose size cohort is provably distinct; see ``sample_elimination``.
+
+    ``reporter`` (standalone exact search only), when given, observes verified links as they are
+    committed and emits provisional progress on stderr. It reads only; it never changes the hashing
+    or the results. It is finished *before* the sample-elimination scratch rows are cleared so a
+    cohort spared by sampling still reads as resolved in its final poll.
 
     The size funnel is scoped. Unscoped, a file and its own snapshot from the previous scan share a
     size, so every re-scanned file entered the funnel and the "hash only duplicate candidates"
     optimisation degenerated towards hashing the entire drive, every run.
     """
-    entry_sql, scope_params = scope.entry_id_sql()
-    candidates = f"""FROM filesystem_entries e
-        LEFT JOIN entry_content_links l ON l.entry_id=e.id AND l.link_status='VERIFIED'
-        WHERE e.entry_type='file' AND l.entry_id IS NULL AND e.id IN ({entry_sql})"""
-    if job_id:
-        # Mirrors the loop's own predicate exactly, so the progress denominator is the real one.
-        total = database.fetch_one(
-            f"""SELECT COUNT(*) AS n {candidates} AND e.size_bytes IN
-                (SELECT size_bytes FROM filesystem_entries WHERE entry_type='file'
-                 AND id IN ({entry_sql}) GROUP BY size_bytes HAVING COUNT(*)>1)""",
-            (*scope_params, *scope_params),
-        )
-        # Named, because this job runs two phases with two denominators and the progress counter
-        # restarts between them — without the label that reads as the stage running twice.
-        update_job(
-            database,
-            job_id,
-            total_estimate=int(total["n"]) if total else 0,
-            current_item="hashing candidates",
-        )
-    # The whole funnel as one stream, hashed by the shared parallel identity service rather than one
-    # file at a time on this thread — this used to run *before* content analysis, so on a first scan
-    # its serial loop did the bulk of the byte volume while the worker pool sat idle. Ordered so
-    # inode-mates are adjacent, which is what lets the service read a hard-linked backup copy once.
-    # Streamed on a read-only connection while the service writes on the writer connection.
-    stream = stream_identity_candidates(
-        database.reader(),
-        f"""SELECT e.id,e.scan_run_id,e.absolute_path,e.size_bytes,e.device_id,e.inode_or_file_id,e.nlink
-            {candidates} AND e.size_bytes IN
-              (SELECT size_bytes FROM filesystem_entries WHERE entry_type='file'
-               AND id IN ({entry_sql}) GROUP BY size_bytes HAVING COUNT(*)>1){{keyset}}""",
-        (*scope_params, *scope_params),
+    from .sample_elimination import clear_eliminations, eliminate_by_sample, scope_key
+
+    sampling: dict[str, Any] | None = None
+    if allow_sampling:
+        sampling = eliminate_by_sample(database, config, scope, job_id)
+    skip = ""
+    skip_params: tuple = ()
+    if sampling and sampling["files_eliminated"]:
+        skip = "AND e.id NOT IN (SELECT entry_id FROM sample_eliminated WHERE scope_key=?)"
+        skip_params = (scope_key(scope),)
+    where, params = scope.entry_query()
+    # Group sizes once, including already linked peers. On a rescan a single
+    # new file may be the second occurrence of an already verified size.
+    # Filter by the same scope inside the size aggregation without building an
+    # inventory-sized ID list. The inner join must also see already linked files.
+    links = (
+        "LEFT JOIN entry_content_links l ON l.entry_id=e.id"
+        if scope.only_unique or scope.only_duplicate_candidates or scope.content_object_ids
+        else ""
     )
-    ensure_content_identity(
+    stream = stream_identity_candidates(
         database,
-        config,
-        # sqlite3.Row is a mapping at runtime (the service reads it by key); typeshed does not model
-        # that, so the stream is cast to the documented contract rather than materialised to dicts.
-        cast("Iterable[Mapping[str, Any]]", stream),
-        job_id,
-        record_errors=True,
-        progress_phase="hashing candidates",
+        f"""SELECT e.id,e.device_id,e.inode_or_file_id FROM filesystem_entries e
+            LEFT JOIN entry_content_links l ON l.entry_id=e.id
+                AND l.link_status='VERIFIED' AND l.hash_verified=1 AND l.size_verified=1
+            {scope.evidence_joins()}
+            WHERE l.entry_id IS NULL AND {where} {skip} AND e.size_bytes IN
+              (SELECT e.size_bytes FROM filesystem_entries e {links} {scope.evidence_joins()}
+               WHERE {where} GROUP BY e.size_bytes HAVING COUNT(*)>1)""",
+        (*params, *skip_params, *params),
+        job_id=job_id,
+        phase="hashing candidates",
+    )
+    if reporter is not None:
+        reporter.start()
+    try:
+        result: dict[str, Any] = dict(
+            ensure_content_identity(
+                database,
+                config,
+                # sqlite3.Row is a mapping at runtime (the service reads it by key); typeshed does
+                # not model that, so the stream is cast to the documented contract rather than
+                # materialised to dicts.
+                cast("Iterable[Mapping[str, Any]]", stream),
+                job_id,
+                scan_run_id=scope.single_run_id,
+                record_errors=True,
+                progress_phase="hashing candidates",
+            )
+        )
+        # Flush the final provisional poll while the sample-eliminated rows still exist, so a cohort
+        # spared by sampling reads as fully resolved rather than stranded as pending.
+        if reporter is not None:
+            reporter.finish()
+    finally:
+        if sampling and sampling["files_eliminated"]:
+            clear_eliminations(database, scope)
+        if reporter is not None:
+            reporter.close()
+    if sampling is not None:
+        result["sampling"] = sampling
+    return result
+
+
+def _member_query(scope: AnalyserScope) -> tuple[str, tuple]:
+    """Seek to one content ID and apply scope directly to its few member rows.
+
+    CROSS JOIN fixes the join order even before the first ANALYZE. Otherwise
+    SQLite may visit every entry of the scan for each individual content ID.
+    """
+    where, params = scope.entry_query()
+    return (
+        f"""SELECT e.id,e.absolute_path FROM entry_content_links l
+            CROSS JOIN filesystem_entries e ON e.id=l.entry_id {scope.evidence_joins()}
+            WHERE l.content_object_id=? AND l.link_status='VERIFIED' AND l.hash_verified=1
+            AND l.size_verified=1 AND {where} ORDER BY length(e.absolute_path),lower(e.absolute_path),e.id""",
+        params,
     )
 
 
@@ -79,8 +130,83 @@ def run_exact_duplicate_analysis(
 ) -> None:
     """Create duplicate groups directly from verified content-object links."""
     scope = resolve_scope(database, scope)
-    entry_sql, scope_params = scope.entry_id_sql()
     _ensure_candidate_links(database, config, scope, job_id)
+    _group_verified(database, scope, job_id, config)
+
+
+#: ``HOUSEKEEPER_GROUP_BUILDER=reference`` selects the per-group Python loop (diagnostics, parity).
+GROUP_BUILDER_ENV = "HOUSEKEEPER_GROUP_BUILDER"
+
+
+def _is_unfiltered_single_run(scope: AnalyserScope) -> bool:
+    """Whether ``scope`` is exactly one scan run with no further narrowing facet.
+
+    The incremental remap derives its dirty set and its guards over the whole current inventory, so it
+    is only safe when the request is a plain single-run scope. Any additional facet (a subtree, a source
+    root, a mime/extension/size/time/classification filter, a uniqueness filter, a content-id list, or an
+    all-history request) means the publisher must honour the scope's own entry predicate and the fast
+    path must stand down. New facets added to :class:`AnalyserScope` fail closed: unless listed here as
+    an allowed empty/false default, their truthiness here keeps the fast path off until reviewed.
+    """
+    if scope.single_run_id is None or scope.include_history:
+        return False
+    return not any(
+        (
+            scope.under,
+            scope.source_id is not None,
+            scope.detected_mime,
+            scope.extensions,
+            scope.size_min is not None,
+            scope.size_max is not None,
+            scope.older_than,
+            scope.newer_than,
+            scope.classification,
+            scope.only_unique,
+            scope.only_duplicate_candidates,
+            scope.content_object_ids,
+        )
+    )
+
+
+def _group_verified(
+    database: Database,
+    scope: AnalyserScope,
+    job_id: int | None,
+    config: AppConfig | None = None,
+):
+    """Publish exact groups set-based in one transaction; the reference loop stays selectable.
+
+    When the delta fast path is live for an *unfiltered* single-run scope, only the content objects a
+    rescan could have touched are refreshed; every other group is reconciled onto the current run's entry
+    ids with the publisher's bulk ``prior_entry_id → entry_id`` remap. Any doubt (no config, a multi-run,
+    content-scoped, or otherwise filtered request, no plan) publishes the whole scope with no remap,
+    exactly as before.
+
+    The fast path demands an unfiltered scope because the remap plan's dirty set and its completeness and
+    currency guards are derived over the whole current inventory, not the request's subtree/extension/etc.
+    filter. Passing that dirty set to :func:`publish_groups` as ``affected_content_ids`` bypasses the
+    scope's own entry predicate, so a filtered scope would otherwise be silently widened to the whole
+    inventory — republishing (and remapping) groups the caller never asked to touch.
+    """
+    if os.environ.get(GROUP_BUILDER_ENV) == "reference":
+        return _group_verified_reference(database, scope, job_id)
+    from .duplicate_publication import publish_groups
+
+    affected: frozenset[int] | None = None
+    remap_run_id: int | None = None
+    if config is not None and _is_unfiltered_single_run(scope):
+        from .incremental_analysis import plan_exact_remap
+
+        plan = plan_exact_remap(database, config, scope.single_run_id)
+        if plan is not None:
+            affected = plan.content_ids
+            remap_run_id = plan.run_id
+    publish_groups(database, scope, job_id, affected_content_ids=affected, remap_run_id=remap_run_id)
+    return None
+
+
+def _group_verified_reference(database: Database, scope: AnalyserScope, job_id: int | None):
+    entry_sql, scope_params = scope.entry_id_sql()
     conn = database.connect()
     conn.execute(
         "UPDATE review_decisions SET stale=1,updated_at=CURRENT_TIMESTAMP WHERE target_type='DUPLICATE_GROUP' AND current=1"
@@ -106,7 +232,7 @@ def run_exact_duplicate_analysis(
             f"""SELECT COUNT(*) AS n FROM (
                  SELECT co.id FROM content_objects co JOIN entry_content_links l ON l.content_object_id=co.id
                  JOIN filesystem_entries e ON e.id=l.entry_id
-                 WHERE l.link_status='VERIFIED' AND l.hash_verified=1 AND e.entry_type='file'
+                 WHERE l.link_status='VERIFIED' AND l.hash_verified=1 AND l.size_verified=1 AND e.entry_type='file'
                  AND e.id IN ({entry_sql})
                  GROUP BY co.id,co.full_hash,co.size_bytes HAVING COUNT(*)>1)""",
             scope_params,
@@ -128,23 +254,18 @@ def run_exact_duplicate_analysis(
         f"""SELECT co.id AS content_id,co.full_hash,co.size_bytes,COUNT(*) AS member_count
            FROM content_objects co JOIN entry_content_links l ON l.content_object_id=co.id
            JOIN filesystem_entries e ON e.id=l.entry_id
-           WHERE l.link_status='VERIFIED' AND l.hash_verified=1 AND e.entry_type='file'
+           WHERE l.link_status='VERIFIED' AND l.hash_verified=1 AND l.size_verified=1 AND e.entry_type='file'
            AND e.id IN ({entry_sql})
            GROUP BY co.id,co.full_hash,co.size_bytes HAVING COUNT(*)>1
            ORDER BY co.full_hash,co.size_bytes""",
         scope_params,
     )
+    member_sql, member_params = _member_query(scope)
     completed = 0
     for group in groups:
         if job_id:
             check_cancelled(database, job_id)
-        members = database.fetch_all(
-            f"""SELECT e.id,e.absolute_path FROM entry_content_links l JOIN filesystem_entries e ON e.id=l.entry_id
-               WHERE l.content_object_id=? AND l.link_status='VERIFIED' AND e.entry_type='file'
-               AND e.id IN ({entry_sql})
-               ORDER BY length(e.absolute_path),lower(e.absolute_path),e.id""",
-            (group["content_id"], *scope_params),
-        )
+        members = database.fetch_all(member_sql, (group["content_id"], *member_params))
         if len(members) < 2:
             continue
         content_id = int(group["content_id"])
@@ -190,18 +311,16 @@ def run_exact_duplicate_analysis(
             {"member_count": len(members), "size_bytes": int(group["size_bytes"])},
             "2",
         )
-        for member in database.iter_rows(
-            "SELECT entry_id FROM exact_duplicate_members WHERE group_id=?", (group_id,)
-        ):
+        for member in members:
             upsert_relationship(
                 database,
                 "DUPLICATE_GROUP",
                 group_id,
                 "ENTRY",
-                int(member["entry_id"]),
+                int(member["id"]),
                 "EXACT_DUPLICATE_MEMBER",
                 1.0,
-                {"canonical": int(member["entry_id"]) == int(canonical["id"])},
+                {"canonical": int(member["id"]) == int(canonical["id"])},
                 "2",
             )
         completed += 1
@@ -221,11 +340,11 @@ def run_exact_duplicate_analysis(
     content_sql, content_params = scope.content_object_id_sql()
     duplicated_globally = """SELECT l.content_object_id FROM entry_content_links l
         JOIN filesystem_entries e ON e.id=l.entry_id
-        WHERE l.link_status='VERIFIED' AND l.hash_verified=1 AND e.entry_type='file'
+        WHERE l.link_status='VERIFIED' AND l.hash_verified=1 AND l.size_verified=1 AND e.entry_type='file'
         GROUP BY l.content_object_id HAVING COUNT(*)>1"""
     duplicated_in_scope = f"""SELECT l.content_object_id FROM entry_content_links l
         JOIN filesystem_entries e ON e.id=l.entry_id
-        WHERE l.link_status='VERIFIED' AND l.hash_verified=1 AND e.entry_type='file'
+        WHERE l.link_status='VERIFIED' AND l.hash_verified=1 AND l.size_verified=1 AND e.entry_type='file'
         AND e.id IN ({entry_sql})
         GROUP BY l.content_object_id HAVING COUNT(*)>1"""
     conn.execute(
@@ -237,4 +356,87 @@ def run_exact_duplicate_analysis(
                        AND content_object_id NOT IN ({duplicated_in_scope})))""",
         (*content_params, *scope_params),
     )
+    from ..reports.duplicate_ranking import bump_generation
+
+    bump_generation(conn)
     conn.commit()
+
+
+def find_duplicates(
+    database: Database,
+    config: AppConfig,
+    source: Path,
+    *,
+    report: bool = True,
+    verify: bool = False,
+    progressive: bool = False,
+) -> dict:
+    """Scan and hash only size collisions on this drive. No parsing or review actions.
+
+    ``progressive`` opts in to provisional progress on stderr (see ``analysers.provisional``). It is
+    read-only observation layered over the same candidate hashing; the stdout summary, the HTML
+    report, and the stored workspace state are all identical whether or not it is on.
+    """
+    from ..config import config_fingerprint
+    from ..jobs import tracked_job
+    from ..reports.contexts import build_duplicates_context
+    from ..reports.generator import render_template
+    from ..scanner import DriveScanner
+
+    source = source.absolute()
+    if not source.is_dir():
+        raise NotADirectoryError(source)
+    fingerprint = config_fingerprint(config)
+    scope = {"source_root": str(source), "verify": verify}
+    with tracked_job(database, "FIND_DUPLICATES", scope, fingerprint) as pipeline:
+        scanner = DriveScanner(database, config)
+        # ``force_rehash=verify`` is also what keeps an explicit verification honest: a forced re-hash
+        # can never reuse an unchanged inventory (``reuse_unchanged_inventory`` stands down on
+        # ``force_rehash``), so ``--verify`` always re-reads and re-hashes the tree rather than
+        # silently resolving to a prior run's stored digests. A non-verify search may reuse an
+        # unchanged inventory, which only ever points ``run_id`` at the still-current prior run — the
+        # candidate hashing and grouping below then run freshly over it, so results are never stale.
+        scanned = scanner.scan(source, resume=not verify, force_rehash=verify, parent_job_id=pipeline)
+        run_id = scanner.last_run_id
+        assert run_id is not None
+        with tracked_job(
+            database, "EXACT_DUPLICATES", {"scan_run": run_id}, fingerprint, parent_job_id=pipeline
+        ) as job:
+            reporter = None
+            if progressive:
+                from .provisional import ProvisionalReporter
+
+                reporter = ProvisionalReporter(database, run_id)
+            hashed = _ensure_candidate_links(
+                database,
+                config,
+                AnalyserScope.for_run(run_id),
+                job,
+                allow_sampling=not verify,
+                reporter=reporter,
+            )
+            update_job(database, job, error_count=hashed["errors"])
+        context = build_duplicates_context(database, config, scan_run_id=run_id, members=report)
+        errors = scanned["errors"] + hashed["errors"]
+        update_job(database, pipeline, error_count=errors)
+        summary: dict = {
+            "scan_run_id": run_id,
+            "source_root": str(source),
+            "files": scanned["files"],
+            "files_hashed": hashed["hashed"],
+            "bytes_hashed": hashed["bytes"],
+            "hard_links_reused": hashed["reused"],
+            "errors": errors,
+            "sampling": hashed.get("sampling"),
+            "duplicate_groups": context["total_groups"],
+            "redundant_bytes": context["total_redundant_bytes"],
+        }
+        if report:
+            target = (
+                config.workspace
+                / config.data["workspace"]["reports_dir"]
+                / f"duplicates-{run_id}.html"
+            )
+            context.update(standalone=True, errors=errors, verify=verify)
+            summary["report"] = str(render_template("exact_duplicates.html.j2", context, target))
+        return summary

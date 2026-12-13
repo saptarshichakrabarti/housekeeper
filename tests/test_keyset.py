@@ -91,3 +91,36 @@ def test_keyset_rejects_a_nonpositive_batch(database):
                 batch_size=0,
             )
         )
+
+
+def test_identity_queue_plans_once(database, monkeypatch):
+    from contextlib import contextmanager
+
+    from housekeeper.core.identity import stream_identity_candidates
+
+    run = _seed(database, [(str(i), i % 2, i // 4) for i in range(71)] + [("null", None, None)])
+    expected = _plain(database, run)
+    examined = []
+    original = database.read_connection
+
+    @contextmanager
+    def instrumented():
+        with original() as conn:
+            conn.create_function("visit", 1, lambda entry: examined.append(entry) or 1)
+            yield conn
+
+    monkeypatch.setattr(database, "read_connection", instrumented)
+    sql = """SELECT id, device_id, inode_or_file_id FROM filesystem_entries
+             WHERE scan_run_id=? AND visit(id)"""
+    rows = stream_identity_candidates(database, sql, (run,), batch_size=3)
+    assert [row["id"] for row in rows] == expected
+    assert sorted(examined) == sorted(expected)
+    assert list(stream_identity_candidates(database, sql, (-1,))) == []
+
+
+def test_empty_current_scope_excludes_unfinished_history(database):
+    from housekeeper.analysers.scope import AnalyserScope
+
+    _seed(database, [("unfinished", 1, 2)])
+    assert not database.fetch_all(*AnalyserScope.current(database).entry_id_sql())
+    assert len(database.fetch_all(*AnalyserScope.all_history().entry_id_sql())) == 1
