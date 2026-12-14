@@ -399,7 +399,14 @@ def test_unstable_full_hash_is_not_accepted(monkeypatch, tmp_path):
     original_stat = target.stat
     states = [original_stat(), original_stat()]
     states[1] = SimpleNamespace(st_size=states[1].st_size + 1, st_mtime_ns=states[1].st_mtime_ns)
-    monkeypatch.setattr("housekeeper.hashing.Path.stat", lambda _self: states.pop(0))
+    # The native core does its own stat calls outside Python.
+    monkeypatch.setattr("housekeeper.hashing._native_hash", lambda *args: None)
+    def changing_stat(path, **kwargs):
+        if path == target and states:
+            return states.pop(0)
+        return original_stat.__func__(path, **kwargs)
+
+    monkeypatch.setattr("housekeeper.hashing.Path.stat", changing_stat)
     result = compute_full_hash(target, "sha256", 1024)
     assert not result.stable
     assert result.digest is None

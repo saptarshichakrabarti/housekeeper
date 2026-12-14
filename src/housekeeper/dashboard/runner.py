@@ -47,6 +47,7 @@ REPORT_KINDS = (
 #: Job types this runner knows how to start again, and the operation that does it. A row's own
 #: ``scope_json`` carries the rest (which source, which kind), so a resume needs nothing else.
 RESUMABLE: dict[str, str] = {
+    "DUPLICATE_REVIEW": "duplicates",
     "QUICKSTART": "quickstart",
     "SCAN": "inventory",
     "ANALYSE_ALL": "analyse",
@@ -80,6 +81,10 @@ class OperationRunner:
         self._lock = threading.Lock()
         self._status: dict[str, Any] = _idle_status()
         self._resumes: int | None = None
+
+    def shutdown(self) -> None:
+        """Let the current job close its database before the server exits."""
+        self._executor.shutdown(wait=True)
 
     def submit(self, operation: str, **kwargs: Any) -> str:
         """Accept and start ``operation`` in the background, or return "busy" if one is running."""
@@ -123,7 +128,7 @@ class OperationRunner:
             raise ValueError(f"cannot resume a {row['job_type']} job from the dashboard")
         scope = json.loads(row["scope_json"] or "{}")
         kwargs: dict[str, Any] = {"resumes": int(root["id"])}
-        if operation in {"quickstart", "inventory"}:
+        if operation in {"quickstart", "inventory", "duplicates"}:
             kwargs["source"] = scope.get("source_root")
             if not kwargs["source"]:
                 raise ValueError("job records no source to scan")
@@ -149,7 +154,17 @@ class OperationRunner:
         # state is safe: one operation runs at a time (see submit's busy check).
         self._resumes = kwargs.pop("resumes", None)
         try:
+            if operation in {"quickstart", "inventory", "duplicates"}:
+                from ..workspace import check_workspace
+
+                check = check_workspace(self._config.workspace, [Path(kwargs["source"])])
+                if check.errors:
+                    raise ValueError("; ".join(check.errors))
             database.initialize()
+            if operation in {"quickstart", "inventory"}:
+                from ..drives import check_saved_source
+
+                check_saved_source(database, Path(kwargs["source"]))
             if operation == "quickstart":
                 from ..quickstart import run_quickstart
 
@@ -161,6 +176,15 @@ class OperationRunner:
                     full=bool(kwargs.get("full")),
                     resumes=self._resumes,
                 )
+            elif operation == "duplicates":
+                from ..duplicate_scan import run_duplicate_scan
+
+                result = run_duplicate_scan(
+                    database, self._config, Path(kwargs["source"]), resumes=self._resumes,
+                    progress=self._on_progress,
+                )
+                with self._lock:
+                    self._status["duplicate_result"] = result
             elif operation == "inventory":
                 self._run_inventory(database, Path(kwargs["source"]))
             elif operation == "analyse":

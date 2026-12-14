@@ -6,13 +6,25 @@ manifest-verified CLI flow: <code>export-review → validate-manifest → move-t
 {% if read_only %}
 <p><em>Dashboard is read-only; a rule can be previewed but not applied.</em></p>
 {% endif %}
+<p><a href="/basket">Review basket</a> · <a href="/folder-review">Compare duplicate folders</a></p>
+{% if not read_only %}
+<form hx-post="/basket/create">
+  {% if selected_run %}<input type="hidden" name="run_id" value="{{ selected_run }}">{% endif %}
+  <label>New basket <input name="name" required maxlength="128" placeholder="Family photos"></label>
+  <button type="submit">Create basket</button>
+</form>
+{% endif %}
 {% if not sessions %}
 <p class="empty-state">No open review session. Create one first:
 <code>housekeeper review create &lt;name&gt;</code>.</p>
 {% else %}
 <form class="jobs-filter" hx-get="/fragments/wizard/preview" hx-target="#wizard-preview" hx-swap="innerHTML">
   <label>Session <select name="session_id">
-    {% for session in sessions %}<option value="{{ session.id }}">{{ session.name }} ({{ session.status }})</option>{% endfor %}
+    {% for session in sessions %}<option value="{{ session.id }}"{% if selected_session == session.id %} selected{% endif %}>{{ session.name }} ({{ session.status }})</option>{% endfor %}
+  </select></label>
+  <label>Source <select name="run_id">
+    <option value=""{% if not selected_run %} selected{% endif %}>All sources (legacy, whole inventory)</option>
+    {% for src in sources %}<option value="{{ src.run_id }}"{% if selected_run == src.run_id %} selected{% endif %}>{{ src.name }} (scan #{{ src.run_id }})</option>{% endfor %}
   </select></label>
   <label>Rule <select name="rule">
     {% for rule in rules %}<option value="{{ rule }}">{{ rule }}</option>{% endfor %}

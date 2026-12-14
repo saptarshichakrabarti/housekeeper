@@ -1,6 +1,14 @@
 <p>Local <strong>query and review</strong> surface · Database integrity: <span class="hk-highlight hk-highlight--emerald">{{ model.integrity }}</span> · File movement is <strong>CLI-only</strong>.</p>
 <p class="overview-refresh{% if model.stale %} overview-refresh--stale{% endif %}">Summary {% if model.refreshed_at %}refreshed {{ model.refreshed_at | relativetime }}{% else %}not yet computed{% endif %}.{% if model.stale %} <span class="stale-badge">Out of date — a scan or analysis has finished since.</span>{% endif %}{% if can_refresh %}
 <button hx-post="/refresh" hx-target="main" hx-swap="innerHTML">Refresh now</button>{% endif %}</p>
+<nav class="controls" aria-label="Storage tasks">
+  {% if has_run_page %}<a class="journey-btn" href="/control">Find duplicates</a>{% endif %}
+  <a class="journey-btn" href="/drives">My drives</a>
+  <a class="journey-btn" href="/treemap">Understand disk usage</a>
+  <a class="journey-btn" href="/coverage">Compare drives</a>
+  <a class="journey-btn" href="/basket">Review basket</a>
+  <a class="journey-btn" href="/history">History</a>
+</nav>
 {% if journey %}
 <section class="card journey-card journey-card--{{ journey.tone }}" data-journey-state="{{ journey.state }}" aria-labelledby="journey-heading">
   <div class="journey-header">

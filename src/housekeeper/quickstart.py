@@ -572,14 +572,10 @@ def _run_pipeline(
 
 def next_steps(config) -> list[str]:
     """Human-readable follow-ups printed after a quickstart run. Advisory text only."""
-    reports_dir = (config.workspace / config.data["workspace"]["reports_dir"]).as_posix()
+    from .status import workspace_status
+
+    action = workspace_status(config)["action"]
     return [
-        f"Browse the generated reports under {reports_dir}",
-        "Start the local dashboard:  housekeeper dashboard   (or: make dashboard)",
-        "Inspect the review queue:   housekeeper review list",
-        (
-            "Everything so far was read-only. Moving files stays a separate, explicit, "
-            "manifest-verified flow: export-review -> validate-manifest -> move-to-review "
-            "(dry-run first). Nothing is ever deleted."
-        ),
+        action["message"] + (f"  {action['command']}" if action["command"] else ""),
+        "The dashboard can record review decisions. This scan was read-only. Nothing was deleted.",
     ]

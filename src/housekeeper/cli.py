@@ -174,7 +174,7 @@ def _iter_inventory(d, c, run_id, force_legacy):
 # the workspace, configure logging into it, or initialize/migrate the database: `analytics` reads a
 # consistent read-only snapshot of whatever inventory already exists, and `watch` only serves an
 # inotify daemon for a path on disk and never touches the workspace database at all.
-_READ_ONLY_COMMANDS = frozenset({"analytics", "watch"})
+_READ_ONLY_COMMANDS = frozenset({"analytics", "watch", "status", "reconcile", "preview-restore"})
 
 
 def _ctx(args):
@@ -183,6 +183,8 @@ def _ctx(args):
         Path(args.workspace) if args.workspace else None,
     )
     read_only = getattr(args, "command", None) in _READ_ONLY_COMMANDS
+    if args.command == "duplicates" and c.workspace.resolve().is_relative_to(args.source_root.resolve()):
+        raise ValueError("Choose a workspace outside the scanned folder")
     d = Database(c.database_path)
     if read_only:
         # No workspace creation, no logging directory, no d.initialize(): a read-only command must
@@ -199,8 +201,12 @@ def _ctx(args):
     return c, d
 
 
-def build_parser():
-    p = argparse.ArgumentParser(prog="housekeeper")
+def build_parser(*, full_help=False):
+    p = argparse.ArgumentParser(
+        prog="housekeeper",
+        description="Inspect drives, find verified copies and review what to keep.",
+        epilog=None if full_help else "Use housekeeper --help-all for the full command reference.",
+    )
     p.add_argument("--config")
     p.add_argument("--workspace")
     p.add_argument(
@@ -215,7 +221,14 @@ def build_parser():
         action="store_true",
         help="suppress live progress output on stderr",
     )
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command", required=True, title="Commands" if full_help else "Everyday tasks",
+                            metavar=None if full_help else "COMMAND")
+    status = sub.add_parser("status", help="show workspace health and the recommended next action")
+    status.add_argument("--source", type=int)
+    status.add_argument("--json", action="store_true")
+    duplicates = sub.add_parser("duplicates", help="find exact copies on one drive for review")
+    duplicates.add_argument("source_root", type=Path)
+    duplicates.add_argument("--json", action="store_true")
     sub.add_parser("init-workspace")
     q = sub.add_parser(
         "quickstart",
@@ -382,10 +395,15 @@ def build_parser():
     m.add_argument("review_root")
     m.add_argument("--dry-run", action="store_true")
     m.add_argument("--yes", action="store_true")
-    rr = sub.add_parser("restore")
+    rr = sub.add_parser("restore", help="restore files from a transfer receipt")
     rr.add_argument("transaction_manifest")
     rr.add_argument("--dry-run", action="store_true")
     rr.add_argument("--yes", action="store_true")
+    reconcile_parser = sub.add_parser("reconcile", help="inspect both paths in a transfer without changing files")
+    reconcile_parser.add_argument("transaction_run_id")
+    preview_parser = sub.add_parser("preview-restore", help="inspect restore conflicts for a recorded transfer")
+    preview_parser.add_argument("transaction_run_id")
+    preview_parser.add_argument("--entry", type=int, action="append")
     cov = sub.add_parser(
         "coverage",
         help="which of a source's files are verified present on another source (read-only)",
@@ -527,22 +545,18 @@ def build_parser():
     cexplain = canonical_sub.add_parser("explain")
     cexplain.add_argument("group_id", type=int)
     cexplain.add_argument("--type", default="PIXEL_IDENTICAL_GROUP")
-    dashboard = sub.add_parser("dashboard")
+    dashboard = sub.add_parser("dashboard", help="inspect saved results in a browser")
     dashboard.add_argument("--host", default=None)
     dashboard.add_argument("--port", type=int, default=None)
     dashboard.add_argument("--no-open-browser", action="store_true")
     dashboard.add_argument("--read-only", action="store_true")
     gui = sub.add_parser(
-        "gui", help="operational dashboard: pick a directory and drive the pipeline from buttons"
+        "gui", help="open the local browser app to scan folders and review duplicates"
     )
     gui.add_argument("--host", default=None)
     gui.add_argument("--port", type=int, default=None)
     gui.add_argument("--no-open-browser", action="store_true")
     gui.add_argument("--read-only", action="store_true")
-    app_cmd = sub.add_parser(
-        "app", help="native desktop window with a real OS folder picker (needs the desktop extra)"
-    )
-    app_cmd.add_argument("--read-only", action="store_true")
     graph = sub.add_parser("graph")
     graph_sub = graph.add_subparsers(dest="graph_command", required=True)
     gb = graph_sub.add_parser("build")
@@ -622,11 +636,18 @@ def build_parser():
     ah = acceleration_sub.add_parser("hash")
     ah.add_argument("path")
     ah.add_argument("--algorithm", default="sha256")
+    if not full_help:
+        everyday = ("gui", "duplicates", "status", "dashboard", "restore")
+        actions = {item.dest: item for item in sub._choices_actions}
+        sub._choices_actions[:] = [actions[name] for name in everyday]
     return p
 
 
 def main(argv=None) -> int:
     """Parse arguments, then dispatch with a top-level user-facing error guard."""
+    if list(sys.argv[1:] if argv is None else argv) == ["--help-all"]:
+        build_parser(full_help=True).print_help()
+        return 0
     args = build_parser().parse_args(argv)
     verbose = bool(getattr(args, "verbose", False))
     database = None
@@ -653,6 +674,40 @@ def main(argv=None) -> int:
 
 def _dispatch(args, c, d) -> int:
     cmd = args.command
+    if cmd in {"reconcile", "preview-restore"}:
+        import json
+
+        from .history import reconcile
+        from .restore_preview import preview_restore
+
+        inspection = (reconcile(d, args.transaction_run_id) if cmd == "reconcile"
+                      else preview_restore(d, args.transaction_run_id, args.entry))
+        print(json.dumps(inspection, indent=2, sort_keys=True))
+        return 0
+    if cmd == "status":
+        import json
+
+        from .status import format_status, workspace_status
+
+        status_result = workspace_status(c, args.source)
+        print(json.dumps(status_result, sort_keys=True) if args.json else format_status(status_result))
+        return 0
+    if cmd == "duplicates":
+        import json
+
+        from .duplicate_scan import run_duplicate_scan
+        from .progress_line import ProgressReporter
+
+        with ProgressReporter(c.database_path, quiet=args.quiet or args.json):
+            scan_summary = run_duplicate_scan(d, c, args.source_root)
+        if args.json:
+            print(json.dumps(scan_summary, sort_keys=True))
+        else:
+            _emit({k: v for k, v in scan_summary.items() if not isinstance(v, (dict, list))})
+            from .workspace import cli_command
+
+            print(f"No files moved. Review exact copies in your browser: {cli_command(c.workspace, 'gui')}")
+        return 2 if scan_summary["errors"] else 0
     if cmd == "init-workspace":
         print(f"Workspace ready: {c.workspace}")
         return 0
@@ -1772,85 +1827,26 @@ def _dispatch(args, c, d) -> int:
             else:
                 print(json.dumps(payload, indent=2))
         return 0
-    if cmd == "dashboard":
+    if cmd in {"dashboard", "gui"}:
         import uvicorn
 
         from .analysers.contact_sheets import contact_sheet_dir
         from .dashboard.app import create_app
+        from .dashboard.browser import LOOPBACK, BrowserServer, LocalOrigin
 
         host = args.host or c.data["dashboard"]["host"]
-        if host not in {"127.0.0.1", "localhost", "::1"} and not c.data["dashboard"].get(
+        if host not in LOOPBACK and not c.data["dashboard"].get(
             "allow_non_loopback", False
         ):
             raise SystemExit(
                 "refusing non-loopback dashboard binding; set dashboard.allow_non_loopback=true explicitly"
             )
-        uvicorn.run(
-            create_app(d, args.read_only, contact_sheet_dir(c)),
-            host=host,
-            port=args.port or c.data["dashboard"]["port"],
-            log_level="info",
-        )
-        return 0
-    if cmd == "gui":
-        import threading
-        import webbrowser
-
-        import uvicorn
-
-        from .analysers.contact_sheets import contact_sheet_dir
-        from .dashboard.app import create_app
-
-        host = args.host or c.data["dashboard"]["host"]
-        if host not in {"127.0.0.1", "localhost", "::1"} and not c.data["dashboard"].get(
-            "allow_non_loopback", False
-        ):
-            raise SystemExit(
-                "refusing non-loopback dashboard binding; set dashboard.allow_non_loopback=true explicitly"
-            )
-        port = args.port or c.data["dashboard"]["port"]
-        if not args.no_open_browser:
-            threading.Timer(1.0, lambda: webbrowser.open(f"http://{host}:{port}")).start()
-        uvicorn.run(
-            create_app(d, args.read_only, contact_sheet_dir(c), config=c),
-            host=host,
-            port=port,
-            log_level="info",
-        )
-        return 0
-    if cmd == "app":
-        import socket
-        import threading
-        import time
-
-        import uvicorn
-
-        from .analysers.contact_sheets import contact_sheet_dir
-        from .dashboard.app import create_app
-        from .desktop import Api
-
-        host, port = "127.0.0.1", c.data["dashboard"]["port"]
-        application = create_app(d, args.read_only, contact_sheet_dir(c), config=c)
-        threading.Thread(
-            target=lambda: uvicorn.run(application, host=host, port=port, log_level="warning"),
-            daemon=True,
-        ).start()
-        for _ in range(50):
-            try:
-                with socket.create_connection((host, port), timeout=0.2):
-                    break
-            except OSError:
-                time.sleep(0.1)
-        try:
-            import webview
-        except ImportError:
-            raise SystemExit(
-                "the desktop app needs pywebview; install it with: pip install 'housekeeper[desktop]'"
-            )
-
-        api = Api()
-        window = webview.create_window("housekeeper", f"http://{host}:{port}", js_api=api)
-        api.window = window
-        webview.start()
+        port = args.port if args.port is not None else c.data["dashboard"]["port"]
+        application = create_app(d, args.read_only, contact_sheet_dir(c), config=c if cmd == "gui" else None)
+        application.add_middleware(LocalOrigin, local=host in LOOPBACK)
+        if cmd == "gui" and not args.no_open_browser:
+            BrowserServer(uvicorn.Config(application, host=host, port=port)).run()
+        else:
+            uvicorn.run(application, host=host, port=port, log_level="info")
         return 0
     return 0

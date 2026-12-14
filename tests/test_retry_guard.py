@@ -124,7 +124,8 @@ def operational_client(config, database):
 
     from housekeeper.dashboard.app import create_app
 
-    return TestClient(create_app(database, config=config))
+    with TestClient(create_app(database, config=config)) as client:
+        yield client
 
 
 def _csrf(client):

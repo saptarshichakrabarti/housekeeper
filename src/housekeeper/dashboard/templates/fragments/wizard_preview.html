@@ -13,6 +13,7 @@
   <br><small>Decisions only. Nothing has been moved or deleted.</small>
 </section>
 {% endif %}
+<p>Scope: {% if plan.run_id %}<strong>{{ plan.source_name }}</strong> only (scan #{{ plan.run_id }}) — groups shared with another source are skipped.{% else %}whole inventory (all sources).{% endif %}</p>
 <section class="card">
   <strong>{{ plan.counts.actionable_groups }}</strong> of {{ plan.counts.groups }} groups would be
   acted on · {{ plan.counts.would_approve }} copies proposed for review
@@ -55,6 +56,7 @@
   <input type="hidden" name="path_prefix" value="{{ plan.path_prefix }}">
   <input type="hidden" name="limit" value="{{ plan.limit }}">
   <input type="hidden" name="after_id" value="{{ plan.after_id }}">
+  {% if plan.run_id %}<input type="hidden" name="run_id" value="{{ plan.run_id }}">{% endif %}
   {# Binds this button to the plan above: if the groups change first, the apply is refused. #}
   <input type="hidden" name="fingerprint" value="{{ plan.fingerprint }}">
   <button type="submit">Record these decisions</button>
@@ -67,6 +69,7 @@
   <input type="hidden" name="path_prefix" value="{{ plan.path_prefix }}">
   <input type="hidden" name="limit" value="{{ plan.limit }}">
   <input type="hidden" name="after_id" value="{{ plan.next_after_id }}">
+  {% if plan.run_id %}<input type="hidden" name="run_id" value="{{ plan.run_id }}">{% endif %}
   <button type="submit">Next {{ plan.limit }} groups →</button>
 </form>
 {% endif %}

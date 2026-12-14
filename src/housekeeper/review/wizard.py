@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 from ..database import Database
-from .decisions import record_decision
+from .decisions import record_decisions_atomic
 
 #: Applying more than this in one request is refused; continue with ``next_after_id``.
 MAX_GROUPS_PER_REQUEST = 500
@@ -26,7 +27,8 @@ def _members(database: Database, group_ids: list[int]) -> dict[int, list[dict]]:
         return {}
     marks = ",".join("?" for _ in group_ids)
     rows = database.fetch_all(
-        f"""SELECT m.group_id,e.id,e.relative_path,e.absolute_path,e.size_bytes,e.modified_at
+        f"""SELECT m.group_id,e.id,e.relative_path,e.absolute_path,e.size_bytes,e.modified_at,
+                   e.scan_run_id
             FROM current_exact_duplicate_members m
             JOIN current_entries e ON e.id=m.entry_id
             WHERE m.group_id IN ({marks}) ORDER BY m.group_id,e.id""",
@@ -41,6 +43,7 @@ def _members(database: Database, group_ids: list[int]) -> dict[int, list[dict]]:
                 "absolute_path": str(row["absolute_path"]),
                 "size_bytes": int(row["size_bytes"] or 0),
                 "modified_at": row["modified_at"],
+                "scan_run_id": int(row["scan_run_id"]) if row["scan_run_id"] is not None else None,
             }
         )
     return out
@@ -127,7 +130,7 @@ def _stale_paths(database: Database, session_id: int, paths: list[str]) -> set[s
     return {str(row["path"]) for row in rows}
 
 
-def plan_fingerprint(groups: list[dict]) -> str:
+def plan_fingerprint(groups: list[dict], run_id: int | None = None) -> str:
     """Digest of exactly what a preview showed: per group, the keeper and the proposed approvals.
 
     This is what binds an apply to the preview a user read. Entry ids are part of it, and a rescan
@@ -143,7 +146,8 @@ def plan_fingerprint(groups: list[dict]) -> str:
         )
         for group in groups
     ]
-    return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+    payload = [run_id, material] if run_id is not None else material
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def preview(
@@ -153,16 +157,47 @@ def preview(
     after_id: int = 0,
     limit: int = 100,
     session_id: int | None = None,
+    run_id: int | None = None,
 ) -> dict:
-    """What the rule would record, group by group. Reads only — no decision is written."""
+    """What the rule would record, group by group. Reads only — no decision is written.
+
+    ``run_id`` scopes the plan to one source: it must be that source's latest completed run. Groups
+    that also have a current member on another source are skipped (never approved), and so are
+    groups whose keeper is no longer on disk. ``None`` keeps the legacy whole-inventory behaviour.
+    """
     if rule not in RULES:
         raise ValueError(f"unknown rule: {rule}")
+    if session_id is not None:
+        session = database.fetch_one("SELECT base_scan_run_id FROM review_sessions WHERE id=?", (session_id,))
+        if session and session["base_scan_run_id"] is not None and session["base_scan_run_id"] != run_id:
+            raise ValueError("Select the scan associated with this basket")
     limit = max(1, min(int(limit), MAX_GROUPS_PER_REQUEST))
-    groups = database.fetch_all(
-        "SELECT id,size_bytes,member_count,canonical_entry_id FROM current_exact_duplicate_groups "
-        "WHERE id>? ORDER BY id LIMIT ?",
-        (int(after_id), limit),
-    )
+    source = None
+    if run_id is None:
+        groups = database.fetch_all(
+            "SELECT id,size_bytes,member_count,canonical_entry_id FROM current_exact_duplicate_groups "
+            "WHERE id>? ORDER BY id LIMIT ?",
+            (int(after_id), limit),
+        )
+    else:
+        run_id = int(run_id)
+        source = database.fetch_one(
+            "SELECT id,display_name FROM source_roots WHERE latest_complete_scan_run_id=?", (run_id,)
+        )
+        if not source:
+            raise ValueError(
+                f"run {run_id} is not the latest completed scan of any source — choose the source again"
+            )
+        groups = database.fetch_all(
+            """SELECT g.id,g.size_bytes,g.member_count,g.canonical_entry_id
+               FROM current_exact_duplicate_groups g
+               WHERE g.id>? AND EXISTS (
+                   SELECT 1 FROM current_exact_duplicate_members m
+                   JOIN current_entries e ON e.id=m.entry_id
+                   WHERE m.group_id=g.id AND e.scan_run_id=?)
+               ORDER BY g.id LIMIT ?""",
+            (int(after_id), run_id, limit),
+        )
     members = _members(database, [int(row["id"]) for row in groups])
     every_member = [m["entry_id"] for group in members.values() for m in group]
     problems = _approvable(database, every_member)
@@ -176,7 +211,24 @@ def preview(
         group_id = int(group["id"])
         canonical = group["canonical_entry_id"] and int(group["canonical_entry_id"])
         group_members = members.get(group_id, [])
-        keeper = _pick(group_members, canonical, rule, path_prefix) if group_members else None
+        scope_reason = None
+        if run_id is not None:
+            if any(m["scan_run_id"] != run_id for m in group_members):
+                scope_reason = "group also has copies on another source"
+            elif not group_members:
+                scope_reason = "no member in this source"
+        keeper = (
+            _pick(group_members, canonical, rule, path_prefix)
+            if group_members and not scope_reason
+            else None
+        )
+        if keeper and run_id is not None:
+            if keeper["entry_id"] in problems:
+                scope_reason = f"keeper: {problems[keeper['entry_id']]}"
+            elif not Path(keeper["absolute_path"]).is_file():
+                scope_reason = "keeper is not available on disk (source offline or file removed)"
+            if scope_reason:
+                keeper = None
         approve = [m for m in group_members if keeper and m["entry_id"] != keeper["entry_id"]]
         blocked = sorted(
             {problems[m["entry_id"]] for m in approve if m["entry_id"] in problems}
@@ -195,7 +247,9 @@ def preview(
                     m["entry_id"] for m in group_members if m["relative_path"] in stale
                 ),
                 "skipped": (
-                    "no member matches the rule"
+                    scope_reason
+                    if scope_reason
+                    else "no member matches the rule"
                     if not keeper
                     else "; ".join(blocked)
                     if blocked
@@ -208,8 +262,11 @@ def preview(
         "rule": rule,
         "path_prefix": path_prefix,
         "session_id": session_id,
+        "run_id": run_id,
+        "source_id": int(source["id"]) if source else None,
+        "source_name": source["display_name"] if source else None,
         "groups": rows,
-        "fingerprint": plan_fingerprint(rows),
+        "fingerprint": plan_fingerprint(rows, run_id),
         "after_id": int(after_id),
         "next_after_id": int(groups[-1]["id"]) if len(groups) == limit else None,
         "limit": limit,
@@ -236,6 +293,7 @@ def apply_rule(
     limit: int = MAX_GROUPS_PER_REQUEST,
     source: str = "dashboard-wizard",
     expected_fingerprint: str | None = None,
+    run_id: int | None = None,
 ) -> dict:
     """Record the rule's decisions for one page of groups, re-deriving them from the database.
 
@@ -251,42 +309,35 @@ def apply_rule(
     """
     if int(limit) > MAX_GROUPS_PER_REQUEST:
         raise ValueError(f"at most {MAX_GROUPS_PER_REQUEST} groups per request")
-    plan = preview(database, rule, path_prefix, after_id, limit, session_id)
-    if expected_fingerprint and expected_fingerprint != plan["fingerprint"]:
-        raise ValueError(
-            "the preview is out of date: these duplicate groups changed since it was shown "
-            "(a rescan, or another decision) — preview again and re-read it before applying"
-        )
+    plan: dict = {}
     approved = kept = 0
-    for group in plan["groups"]:
-        if group["skipped"]:
-            continue
-        reason = f"wizard:{rule}"
-        record_decision(
-            database,
-            session_id,
-            "ENTRY",
-            group["keeper"]["entry_id"],
-            "MARK_KEEP",
-            reason=reason,
-            source=source,
-        )
-        kept += 1
-        for member in group["approve"]:
-            record_decision(
-                database,
-                session_id,
-                "ENTRY",
-                member["entry_id"],
-                "APPROVE_FOR_REVIEW",
-                reason=reason,
-                source=source,
+
+    def revalidate():
+        nonlocal approved, kept
+        plan.update(preview(database, rule, path_prefix, after_id, limit, session_id, run_id))
+        if expected_fingerprint is not None and expected_fingerprint != plan["fingerprint"]:
+            raise ValueError(
+                "the preview is out of date: these duplicate groups changed since it was shown "
+                "(a rescan, or another decision) — preview again and re-read it before applying"
             )
-            approved += 1
+        items = []
+        for group in plan["groups"]:
+            if group["skipped"]:
+                continue
+            items.append(("ENTRY", group["keeper"]["entry_id"], "MARK_KEEP"))
+            kept += 1
+            for member in group["approve"]:
+                items.append(("ENTRY", member["entry_id"], "APPROVE_FOR_REVIEW"))
+                approved += 1
+        return items
+
+    record_decisions_atomic(database, session_id, revalidate, reason=f"wizard:{rule}", source=source)
     return {
         **plan["counts"],
         "rule": rule,
         "session_id": session_id,
+        "run_id": run_id,
+        "source_name": plan["source_name"],
         "kept": kept,
         "approved": approved,
         "after_id": int(after_id),

@@ -1,0 +1,99 @@
+<p>Your basket is a review session's current approvals. This page only <strong>inspects</strong> it:
+nothing is moved, written to a destination, or approved here. Moving stays the separate,
+manifest-verified CLI flow (dry-run first).</p>
+{% if basket.unknown_session %}
+<p class="empty-state">That review session does not exist or is archived. Choose one below.</p>
+{% endif %}
+{% if not basket.sessions %}
+<p class="empty-state">No review session yet. Start in the <a href="/wizard">guided duplicate review</a>.</p>
+{% elif basket.chooser or basket.unknown_session %}
+<section class="card">
+  <h2>Choose a basket</h2>
+  <p>Several review sessions exist. They are never merged; pick one.</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Session</th><th>Status</th><th>Selected</th><th>Updated</th></tr></thead>
+    <tbody>
+    {% for s in basket.sessions %}
+      <tr><td><a href="/basket?session_id={{ s.id }}">{{ s.name }}</a></td><td>{{ s.status }}</td>
+          <td>{{ s.selected | thousands }}</td><td>{{ s.updated_at }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% elif basket.session %}
+{% set c = basket.counts %}{% set b = basket.bytes %}
+<section class="card">
+  <h2>{{ basket.session.name }} <small>({{ basket.session.status }})</small></h2>
+  {% if basket.sessions | length > 1 %}
+  <p>Switch: {% for s in basket.sessions %}{% if s.id != basket.session.id %}<a href="/basket?session_id={{ s.id }}">{{ s.name }}</a> {% endif %}{% endfor %}</p>
+  {% endif %}
+  {% if not basket.editable %}<p><em>This session is {{ basket.session.status }} and can no longer be changed.</em></p>{% endif %}
+  <div class="table-scroll"><table>
+    <thead><tr><th>Group</th><th>Files</th><th>Bytes</th></tr></thead>
+    <tbody>
+      <tr><td>Eligible (verified duplicates, not yet decided)</td><td>{{ c.eligible | thousands }}</td><td></td></tr>
+      <tr><td>Selected (would be exported)</td><td>{{ c.selected | thousands }}</td><td>{{ b.selected | filesizeformat }}</td></tr>
+      <tr><td>Stale (needs re-review)</td><td>{{ c.stale | thousands }}</td><td>{{ b.stale | filesizeformat }}</td></tr>
+      <tr><td>Blocked (cannot be approved now)</td><td>{{ c.blocked | thousands }}</td><td>{{ b.blocked | filesizeformat }}</td></tr>
+      <tr><td>Retained (keepers)</td><td>{{ c.retained | thousands }}</td><td>{{ b.retained | filesizeformat }}</td></tr>
+    </tbody>
+  </table></div>
+  {% if basket.exclusions %}
+  <p>Other decisions recorded (not in the basket):
+  {% for name, n in basket.exclusions.items() %}{{ name }}: {{ n | thousands }}{% if not loop.last %}, {% endif %}{% endfor %}.</p>
+  {% endif %}
+  {% if c.stale or c.blocked %}
+  <p class="warning"><strong>{{ (c.stale + c.blocked) | thousands }} entries are not exportable as they stand.</strong>
+  They stay listed below until you <a href="{{ basket.wizard_url }}">re-review them in the wizard</a> or remove them.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Files</h2>
+  {% if not basket.rows %}
+  <p class="empty-state">Nothing selected yet. Use the <a href="{{ basket.wizard_url }}">guided duplicate review</a> to add files.</p>
+  {% else %}
+  <div class="table-scroll"><table>
+    <thead><tr><th>Status</th><th>Path</th><th>Size</th><th>Keeper</th><th>Why</th><th></th></tr></thead>
+    <tbody>
+    {% for r in basket.rows %}
+      <tr>
+        <td>{{ r.status }}</td>
+        <td class="path">{{ r.relative_path }}</td>
+        <td>{{ r.size_bytes | filesizeformat }}</td>
+        <td class="path">{% if r.keeper %}{{ r.keeper.relative_path }}{% if r.keeper.stale %} (stale){% endif %}{% else %}no keeper recorded{% endif %}</td>
+        <td>{{ r.reason or r.reason_recorded }}</td>
+        <td>{% if basket.editable and not read_only %}
+          <form hx-post="/basket/{{ basket.session.id }}/remove" hx-target="main" hx-swap="innerHTML">
+            <input type="hidden" name="entry_id" value="{{ r.entry_id }}">
+            <button type="submit">Remove</button>
+          </form>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <p>Showing {{ basket.offset + 1 }}–{{ basket.offset + basket.rows | length }} of {{ basket.total_rows | thousands }}.
+  {% if basket.offset > 0 %}<a href="/basket?session_id={{ basket.session.id }}&amp;offset={{ [basket.offset - basket.limit, 0] | max }}">Previous</a>{% endif %}
+  {% if basket.next_offset is not none %}<a href="/basket?session_id={{ basket.session.id }}&amp;offset={{ basket.next_offset }}">Next</a>{% endif %}</p>
+  {% endif %}
+  {% if basket.retained %}
+  <h3>Retained keepers</h3>
+  <ul>{% for k in basket.retained %}<li class="path">{{ k.relative_path }}{% if k.stale %} (stale){% endif %}</li>{% endfor %}</ul>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Export and dry-run</h2>
+  {% if c.blocked or c.stale or not c.selected %}
+  <p>Resolve blocked or stale entries and select at least one eligible file before exporting.</p>
+  {% else %}
+  <p>Use the terminal for the dry run. Set WORKSPACE to the active Housekeeper data folder,
+  MANIFEST to a new JSONL path and REVIEW_ROOT to the external review folder.</p>
+  <pre>housekeeper --workspace "${WORKSPACE:?}" review validate {{ basket.session.id }}
+housekeeper --workspace "${WORKSPACE:?}" review export {{ basket.session.id }} --output "${MANIFEST:?}" --format jsonl
+housekeeper --workspace "${WORKSPACE:?}" validate-manifest "${MANIFEST:?}"
+housekeeper --workspace "${WORKSPACE:?}" move-to-review "${MANIFEST:?}" "${REVIEW_ROOT:?}" --dry-run</pre>
+  {% endif %}
+</section>
+{% endif %}
+<p class="hint">Also see <a href="/wizard">Guided duplicate review</a> · <a href="/review">Review queue</a> · <a href="/manifests">Manifest center</a>.</p>

@@ -7,6 +7,7 @@ Conflicts: most protective wins. Fail closed: inspect failures become ``ERROR``,
 from __future__ import annotations
 
 import json
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -203,6 +204,10 @@ def _candidate_config_paths(config: AppConfig | None, filename: str):
     """Search the workspace, the CWD, and the source-tree ``config/`` directory."""
     if config is not None:
         yield config.workspace / "config" / filename
+    bundled = getattr(sys, "_MEIPASS", None)
+    if bundled:
+        yield Path(bundled) / "config" / filename
+        return
     yield Path.cwd() / "config" / filename
     yield Path(__file__).resolve().parents[2] / "config" / filename
 

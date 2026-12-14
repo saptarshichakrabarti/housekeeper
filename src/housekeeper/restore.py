@@ -3,6 +3,7 @@ from pathlib import Path
 
 from .constants import LEGACY_HASH_ALGORITHM
 from .hashing import compute_full_hash
+from .transfer_lock import transfer_lock
 from .verified_transfer import regular_file, require_transfer_support, verified_transfer
 
 
@@ -44,6 +45,15 @@ def verify_transaction(manifest: Path) -> list[dict]:
 
 
 def restore_transaction(manifest: Path, dry_run=False, yes=False, database=None):
+    if dry_run:  # read-only preview: no exclusion needed
+        return _restore_transaction(manifest, dry_run, yes, database)
+    # Transaction manifests live in <workspace>/manifests; without a database infer the workspace.
+    workspace = database.path.parent if database is not None else Path(manifest).resolve().parent.parent
+    with transfer_lock(workspace):
+        return _restore_transaction(manifest, dry_run, yes, database)
+
+
+def _restore_transaction(manifest: Path, dry_run, yes, database):
     results = []
     for line in manifest.read_text(encoding="utf-8").splitlines():
         r = json.loads(line)

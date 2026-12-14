@@ -1,26 +1,41 @@
 {% extends "_base.html.j2" %}
 {% block content %}
-<p class="facts">For each source: how many of its files have the same content, verified by hash, on
-at least one <em>other</em> source. "Verified elsewhere" is a statement about where content was
-found — <b>not</b> that anything is safe to delete. Files with no verified hash are counted as
-unknown, never as covered.</p>
+<p class="facts">For each source: how many of its files have the same content, verified by hash on
+both sides, in the current snapshot of at least one <em>other</em> source. "Verified elsewhere" is a
+statement about where content was found — <b>not</b> that anything is safe to delete. Files with no
+verified hash are counted as unknown, never as covered; "no verified match found" is not proof that
+a file is unique.</p>
 {% if not comparable %}
 <p class="warn">Only one source has been scanned, so there is nothing to compare it against. Scan a
 second drive to see which of its files exist in both places.</p>
 {% endif %}
 {% for source in sources %}
 <h2>{{ source.name }} <small class="path">({{ source.path }})</small></h2>
+{% if source.info %}
+<p>Snapshot {{ source.info.snapshot_at or "date unknown" }} · {{ source.info.files }} files ·
+  {{ source.info.bytes | human_size }} · {{ source.info.errors }} scan errors</p>
+{% endif %}
 <p>{{ source.summary }}</p>
 <div class="cards">
   <div class="card"><b>{{ source.buckets.covered.count }}</b>verified elsewhere<br>
     <small>{{ source.buckets.covered.bytes | human_size }}</small></div>
-  <div class="card"><b>{{ source.buckets.unique.count }}</b>only copy here<br>
+  <div class="card"><b>{{ source.buckets.unique.count }}</b>only copy here (no verified match found)<br>
     <small>{{ source.buckets.unique.bytes | human_size }}</small></div>
   <div class="card"><b>{{ source.buckets.unknown.count }}</b>unknown (no hash)<br>
     <small>{{ source.buckets.unknown.bytes | human_size }}</small></div>
 </div>
+{% if source.evidence %}
+<p>Of the verified-elsewhere files: {{ source.evidence.independent.count }} on independent storage,
+  {{ source.evidence.same_volume.count }} on the same volume, {{ source.evidence.volume_unknown.count }}
+  with volume identity unknown.</p>
+{% endif %}
+{% if source.caveats %}
+<ul class="warn">
+  {% for note in source.caveats %}<li>{{ note }}</li>{% endfor %}
+</ul>
+{% endif %}
 {% if source.unique_files %}
-<h3>Largest files with no verified copy elsewhere</h3>
+<h3>Largest files with no verified match in the selected indexes</h3>
 <div class="overflow"><table>
   <tr><th>Path</th><th class="num">Size</th></tr>
   {% for f in source.unique_files %}

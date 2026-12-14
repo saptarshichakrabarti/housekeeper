@@ -1,0 +1,34 @@
+<p>Choose two folders in the same saved scan. Enter paths relative to the indexed root.
+Only verified file pairs with the proposed keeper can be selected. Nothing moves here.</p>
+<form class="jobs-filter" method="get" action="/folder-review">
+  <label>Saved scan <select name="run_id" required>
+  {% for run in runs %}<option value="{{ run.id }}"{% if selected == run.id %} selected{% endif %}>{{ run.name }} · #{{ run.id }}</option>{% endfor %}
+  </select></label>
+  <label>Keep under <input name="keep_folder" required value="{{ keep_folder }}"></label>
+  <label>Compare with <input name="extra_folder" required value="{{ extra_folder }}"></label>
+  <button type="submit">Preview pairs</button>
+</form>
+{% if error %}<p role="alert">{{ error }}</p>{% endif %}
+{% if plan %}
+<h2>Saved folder comparison · {{ plan.relation }}</h2>
+<p>{{ plan.counts.would_approve }} proposed files · {{ plan.counts.would_approve_bytes | filesizeformat }}
+  · {{ plan.counts.skipped }} skipped · {{ plan.counts.different }} different</p>
+{% for key in ['only_in_keep','only_in_extra','different','incomplete','ambiguous'] %}
+{% if plan[key] %}<details><summary>{{ key | replace('_',' ') }} ({{ plan[key]|length }})</summary>
+<ul>{% for path in plan[key][:100] %}<li>{{ path }}</li>{% endfor %}</ul></details>{% endif %}
+{% endfor %}
+{% for item in plan.skipped[:100] %}<p>{{ item.extra.relative_path }} · {{ item.reason }}</p>{% endfor %}
+<table><thead><tr><th>Keep</th><th>Add to basket</th></tr></thead><tbody>
+{% for pair in plan.pairs[:500] %}<tr><td>{{ pair.keep.relative_path }}</td><td>{{ pair.extra.relative_path }}</td></tr>{% endfor %}
+</tbody></table>
+{% if plan.pairs|length > 500 %}<p>Showing 500 pairs. Choose smaller folders before applying.</p>
+{% elif plan.pairs and sessions and not read_only %}
+<form hx-post="/folder-review/apply" hx-swap="outerHTML">
+  {% for key in ['run_id','keep_folder','extra_folder','fingerprint'] %}<input type="hidden" name="{{ key }}" value="{{ plan[key] }}">{% endfor %}
+  <label>Basket <select name="session_id" required><option value="">Choose a basket</option>
+  {% for session in sessions %}<option value="{{ session.id }}">{{ session.name }}</option>{% endfor %}</select></label>
+  <button type="submit">Add proposed pairs</button>
+</form>
+{% endif %}
+{% endif %}
+<p><a href="/wizard">Guided review and basket setup</a></p>

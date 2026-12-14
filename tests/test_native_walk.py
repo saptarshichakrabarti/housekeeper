@@ -213,8 +213,13 @@ def test_native_names_matches_scandir_on_the_real_core(monkeypatch, tmp_path):
     expected = {"plain.txt", "sub dir", "café.md"}
     if os.name == "posix":
         raw = b"weird-\xff\xfe"
-        os.mkdir(os.path.join(os.fsencode(tmp_path), raw))
-        expected.add(os.fsdecode(raw))
+        try:
+            os.mkdir(os.path.join(os.fsencode(tmp_path), raw))
+        except OSError as exc:
+            if exc.errno != errno.EILSEQ:  # Some macOS volumes require valid UTF-8.
+                raise
+        else:
+            expected.add(os.fsdecode(raw))
 
     monkeypatch.setenv("HOUSEKEEPER_CORE", str(binary))
     native_walk.reset_backends()  # re-probe now that the core is pointed at the real binary
@@ -226,4 +231,7 @@ def test_native_names_matches_scandir_on_the_real_core(monkeypatch, tmp_path):
 
     assert len(names) == len(set(names))  # no duplicates across chunk boundaries
     assert set(names) == set(os.listdir(tmp_path))
-    assert set(names) == expected
+    # Filesystems may return a decomposed form of the accented fixture name.
+    import unicodedata
+
+    assert {unicodedata.normalize("NFC", name) for name in names} == expected

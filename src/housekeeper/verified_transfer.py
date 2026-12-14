@@ -51,7 +51,11 @@ def _copy_attributes(source: int, destination: int) -> None:
         raise
     for name in names:
         if name.startswith("user.") or name == "system.posix_acl_access":
-            os.setxattr(destination, name, os.getxattr(source, name))
+            get_attr = getattr(os, "getxattr", None)
+            set_attr = getattr(os, "setxattr", None)
+            if get_attr is None or set_attr is None:
+                raise OSError("cannot preserve extended attributes on this platform")
+            set_attr(destination, name, get_attr(source, name))
 
 
 @contextmanager

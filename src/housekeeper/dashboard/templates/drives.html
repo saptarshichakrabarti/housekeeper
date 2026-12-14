@@ -1,0 +1,37 @@
+<p>Saved drives and folders, as last indexed. This page reads stored snapshots only: it never opens
+the original paths, so a disconnected drive can be browsed safely. Figures are
+<strong>historical</strong> and may differ from what is on the disk now. Nothing is reconnected
+automatically; a reused mount point or unclear identity must be resolved and rescanned by you.</p>
+{% for d in drives %}
+<section class="card">
+  <h2>{{ d.name }} <small>({{ d.kind }})</small></h2>
+  <p class="path">Last known path: {{ d.path_hint }}</p>
+  {% if d.needs_resolution %}
+  <p class="warning">Identity uncertain: another saved source used this path. Confirm which drive
+  this is and rescan before relying on it. Earlier approvals are not carried over by path.</p>
+  {% else %}
+  <p>Connection not checked (browsing does not touch the disk).</p>
+  {% endif %}
+  <div class="table-scroll"><table>
+    <tbody>
+      <tr><th>Last seen</th><td>{{ d.last_seen or "never" }}</td></tr>
+      <tr><th>Last successfully indexed</th><td>{{ d.last_indexed or "never" }}</td></tr>
+      <tr><th>Latest attempt</th><td>{% if d.latest_attempt %}{{ d.latest_attempt.status }} ({{ d.latest_attempt.started_at }}){% else %}none{% endif %}</td></tr>
+      <tr><th>Errors in latest attempt</th><td>{{ d.errors | thousands }}</td></tr>
+      <tr><th>Indexed files (historical)</th><td>{{ d.files | thousands }}</td></tr>
+      <tr><th>Indexed bytes (historical)</th><td>{{ d.bytes | filesizeformat }}</td></tr>
+    </tbody>
+  </table></div>
+  {% if not read_only %}
+  <button hx-post="/drives/{{ d.id }}/check" hx-target="#identity-{{ d.id }}">Check connection</button>
+  <span id="identity-{{ d.id }}" role="status"></span>
+  <form hx-post="/drives/{{ d.id }}/rename">
+    <label for="name-{{ d.id }}">Friendly name</label>
+    <input id="name-{{ d.id }}" name="name" value="{{ d.name }}" maxlength="120" required>
+    <button type="submit">Rename</button>
+  </form>
+  {% endif %}
+</section>
+{% else %}
+<p class="empty-state">No drives saved yet. Scan a folder or drive to add it here.</p>
+{% endfor %}

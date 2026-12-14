@@ -1,0 +1,22 @@
+<p>Past moves to review. This page only reads saved records; it does not rescan or re-verify anything.
+Times show when each file was last recorded, not a fresh check.</p>
+{% macro table(items) %}
+{% for run in items %}
+<details{% if run.unfinished %} open{% endif %}>
+  <summary>{{ run.run_id }} · {{ run.started_at }}
+    {% for status, n in run.counts.items() %} · {{ n }} {{ status or 'unknown' }}{% endfor %}
+    {% if run.unfinished %}· <strong>interrupted</strong>{% endif %}</summary>
+  <p>Receipt: {% if run.receipt.present %}{{ run.receipt.path }}{% else %}missing ({{ run.receipt.path }}){% endif %}</p>
+  {% if run.recovery_action %}<p>Inspect with <code>housekeeper --workspace "${WORKSPACE:?}" reconcile {{ run.run_id }}</code> (read only)</p>{% endif %}
+  {% if run.counts.MOVED %}<p>Check restore conflicts with <code>housekeeper --workspace "${WORKSPACE:?}" preview-restore {{ run.run_id }}</code>.</p>{% endif %}
+  <table><thead><tr><th>Original</th><th>Staged</th><th>Status</th><th>Reason</th><th>Recorded</th><th>Restore</th></tr></thead><tbody>
+  {% for f in run.files %}<tr><td>{{ f.original_path }}</td><td>{{ f.staged_path }}</td><td>{{ f.status }}</td>
+    <td>{{ f.reason or '' }}</td><td>{{ f.verified_at or '' }}</td><td>{{ f.restore_status or '' }}</td></tr>{% endfor %}
+  </tbody></table>
+</details>
+{% endfor %}
+{% endmacro %}
+<h2>Runs</h2>
+{% if history.runs %}{{ table(history.runs) }}{% else %}<p>No moves recorded.</p>{% endif %}
+<h2>Dry runs</h2>
+{% if history.dry_runs %}{{ table(history.dry_runs) }}{% else %}<p>No dry runs recorded.</p>{% endif %}

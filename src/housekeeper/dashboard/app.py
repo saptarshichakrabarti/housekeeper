@@ -6,6 +6,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
+from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
 from typing import Annotated, Any
@@ -73,7 +74,17 @@ def create_app(
         decision_label=decision_label,
         reason_labels=reason_labels,
     )
-    app = FastAPI(title="housekeeper", docs_url=None, redoc_url=None)
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            if runner is not None:
+                import asyncio
+
+                await asyncio.to_thread(runner.shutdown)
+
+    app = FastAPI(title="housekeeper", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
     # Every read-only surface (the service and all GET endpoints) goes through the per-thread
     # read-only connection pool; only the writer connection (`database`) records decisions, runs
@@ -1046,11 +1057,26 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     def overview():
         model = service.overview()
+        journey = build_overview_journey(model)
+        if runner is not None and config is not None and not _runner_busy():
+            from ..status import workspace_status
+
+            action = workspace_status(config)["action"]
+            destinations = {
+                "resolve_transfer": ("Inspect transfer records", "/manifests"),
+                "resume_interrupted_work": ("Inspect interrupted work", "/activity"),
+                "refresh_stale_approvals": ("Review changes", "/review"),
+                "review_basket": ("Review selections", "/review"),
+            }
+            if action["code"] in destinations:
+                label, href = destinations[action["code"]]
+                journey["summary"] = action["message"]
+                journey["primary_action"] = {"kind": "link", "label": label, "href": href}
         return template_page(
             "Overview",
             "overview.html",
             model=model,
-            journey=build_overview_journey(model),
+            journey=journey,
             can_refresh=not read_only,
             has_run_page=runner is not None,
             active_path="",
@@ -1354,8 +1380,14 @@ def create_app(
         return {**dict(entry), **(dict(summary) if summary else {})}
 
     @app.get("/wizard", response_class=HTMLResponse)
-    def wizard_page():
-        """Rule-based bulk duplicate review. Records decisions; never moves or deletes anything."""
+    def wizard_page(
+        session_id: int | None = Query(None, ge=1), run_id: int | None = Query(None, ge=1)
+    ):
+        """Rule-based bulk duplicate review. Records decisions; never moves or deletes anything.
+
+        ``run_id`` binds the review to one source's latest completed run; without it the legacy
+        whole-inventory review is offered.
+        """
         from ..review.wizard import RULES
 
         return template_page(
@@ -1363,6 +1395,15 @@ def create_app(
             "wizard.html",
             active_path="wizard",
             rules=RULES,
+            selected_session=session_id,
+            selected_run=run_id,
+            sources=[
+                dict(row)
+                for row in reader.fetch_all(
+                    "SELECT latest_complete_scan_run_id run_id,display_name name FROM source_roots "
+                    "WHERE latest_complete_scan_run_id IS NOT NULL ORDER BY display_name"
+                )
+            ],
             read_only=read_only,
             sessions=open_review_sessions(),
         )
@@ -1374,11 +1415,16 @@ def create_app(
         path_prefix: str = Query("", max_length=1024),
         after_id: int = Query(0, ge=0),
         limit: int = Query(50, ge=1, le=MAX_GROUPS_PER_REQUEST),
+        run_id: str = Query(""),  # the "All sources" option submits an empty string
     ):
         from ..review.wizard import preview
 
+        if run_id and not run_id.isdecimal():
+            raise HTTPException(422, "invalid run_id")
         try:
-            plan = preview(reader, rule, path_prefix, after_id, limit, session_id)
+            plan = preview(
+                reader, rule, path_prefix, after_id, limit, session_id, int(run_id) if run_id else None
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return template_fragment(
@@ -1393,6 +1439,7 @@ def create_app(
         path_prefix: Annotated[str, Form()] = "",
         after_id: Annotated[int, Form()] = 0,
         limit: Annotated[int, Form()] = 50,
+        run_id: Annotated[int | None, Form()] = None,
         x_csrf_token: str | None = Header(default=None),
     ):
         guard(x_csrf_token)
@@ -1407,31 +1454,169 @@ def create_app(
                 after_id,
                 limit,
                 expected_fingerprint=fingerprint,
+                run_id=run_id,
             )
-            plan = preview(reader, rule, path_prefix, after_id, limit, session_id)
+            plan = preview(reader, rule, path_prefix, after_id, limit, session_id, run_id)
         except ValueError as exc:
             # A changed preview is the expected case here, not a server fault: re-render the current
             # plan with the reason, so the user reads the new one instead of a bare error.
-            plan = preview(reader, rule, path_prefix, after_id, limit, session_id)
+            try:
+                plan = preview(reader, rule, path_prefix, after_id, limit, session_id, run_id)
+            except ValueError as inner:  # the run itself is no longer current
+                raise HTTPException(422, str(inner)) from inner
             return template_fragment(
                 "fragments/wizard_preview.html", plan=plan, applied=None, refused=str(exc)
             )
         return template_fragment("fragments/wizard_preview.html", plan=plan, applied=applied)
 
+    @app.get("/folder-review", response_class=HTMLResponse)
+    def folder_review(run_id: int | None = None, keep_folder: str = "", extra_folder: str = ""):
+        from ..review.folders import folder_preview
+
+        plan = error = None
+        if run_id is not None:
+            try:
+                plan = folder_preview(reader, run_id, keep_folder, extra_folder)
+            except ValueError as exc:
+                error = str(exc)
+        return template_page(
+            "Compare duplicate folders", "folder_review.html", plan=plan, error=error,
+            runs=reader.fetch_all("SELECT latest_complete_scan_run_id id, display_name name "
+                                  "FROM source_roots WHERE latest_complete_scan_run_id IS NOT NULL"),
+            sessions=open_review_sessions(), read_only=read_only, selected=run_id,
+            keep_folder=keep_folder, extra_folder=extra_folder,
+        )
+
+    @app.post("/folder-review/apply", response_class=HTMLResponse)
+    def folder_apply(session_id: Annotated[int, Form()], run_id: Annotated[int, Form()],
+                     keep_folder: Annotated[str, Form()], extra_folder: Annotated[str, Form()],
+                     fingerprint: Annotated[str, Form()],
+                     x_csrf_token: str | None = Header(default=None)):
+        guard(x_csrf_token)
+        from ..review.folders import apply_folder
+
+        try:
+            outcome = apply_folder(database, session_id, run_id, keep_folder, extra_folder, fingerprint)
+        except ValueError as exc:
+            return HTMLResponse(f"<p>{escape(str(exc))}</p>")
+        return HTMLResponse(f"<p>Added {outcome['approved']} files. Skipped {len(outcome['skipped'])}. "
+                            f'<a href="/basket?session_id={session_id}">Check basket</a></p>')
+
+    @app.get("/drives", response_class=HTMLResponse)
+    def drives_page():
+        from ..drives import drive_library
+
+        return template_page("My drives", "drives.html", drives=drive_library(reader),
+                             read_only=read_only, active_path="drives")
+
+    @app.post("/drives/{source_id}/check", response_class=HTMLResponse)
+    def check_drive(source_id: int, x_csrf_token: str | None = Header(default=None)):
+        guard(x_csrf_token)
+        from ..drives import check_saved_source
+
+        source = reader.fetch_one("SELECT last_mount_path FROM source_roots WHERE id=?", (source_id,))
+        if not source:
+            raise HTTPException(404, "Unknown source")
+        try:
+            status = check_saved_source(reader, Path(source["last_mount_path"]))
+        except OSError:
+            return HTMLResponse("Disconnected or inaccessible. Reconnect the drive and check again.")
+        except ValueError as exc:
+            return HTMLResponse(escape(str(exc)))
+        if status != "matched":
+            return HTMLResponse("Identity uncertain. Check the mount path before rescanning.")
+        return HTMLResponse("The connected folder matches the saved identity. File contents were not rechecked.")
+
+    @app.post("/drives/{source_id}/rename", response_class=HTMLResponse)
+    def rename_drive(source_id: int, name: Annotated[str, Form(max_length=128)],
+                     x_csrf_token: str | None = Header(default=None)):
+        guard(x_csrf_token)
+        from ..drives import rename_source
+
+        try:
+            rename_source(database, source_id, name)
+        except KeyError as exc:
+            raise HTTPException(404, "Unknown source") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return HTMLResponse("", headers={"HX-Redirect": "/drives"})
+
+    @app.get("/basket", response_class=HTMLResponse)
+    def basket_page(session_id: int | None = Query(None, ge=1), offset: int = Query(0, ge=0)):
+        from ..review.basket import basket_preview
+
+        try:
+            basket = basket_preview(reader, session_id, offset=offset)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return template_page("Review basket", "basket.html", basket=basket,
+                             read_only=read_only, active_path="basket")
+
+    @app.post("/basket/create", response_class=HTMLResponse)
+    def new_basket(name: Annotated[str, Form(max_length=128)],
+                   run_id: Annotated[int | None, Form(gt=0)] = None,
+                   x_csrf_token: str | None = Header(default=None)):
+        guard(x_csrf_token)
+        from ..review.decisions import create_session
+
+        if not name.strip():
+            raise HTTPException(422, "Choose a basket name")
+        if run_id is not None and not reader.fetch_one(
+            "SELECT 1 FROM source_roots WHERE latest_complete_scan_run_id=?", (run_id,)
+        ):
+            raise HTTPException(409, "This scan is out of date. Open the latest scan.")
+        try:
+            session_id = create_session(database, name.strip(), base_scan_run_id=run_id)
+        except sqlite3.IntegrityError as exc:
+            database.connect().rollback()
+            raise HTTPException(409, "Choose a different basket name") from exc
+        suffix = f"&run_id={run_id}" if run_id is not None else ""
+        return HTMLResponse("", headers={"HX-Redirect": f"/wizard?session_id={session_id}{suffix}"})
+
+    @app.post("/basket/{session_id}/remove", response_class=HTMLResponse)
+    def basket_remove(session_id: int, entry_id: Annotated[int, Form(gt=0)],
+                      x_csrf_token: str | None = Header(default=None)):
+        guard(x_csrf_token)
+        from ..review.basket import remove_selection
+
+        try:
+            remove_selection(database, session_id, entry_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return HTMLResponse("", headers={"HX-Redirect": f"/basket?session_id={session_id}"})
+
+    @app.get("/history", response_class=HTMLResponse)
+    def history_page():
+        from ..history import history
+
+        return template_page("History", "history.html", history=history(database),
+                             read_only=read_only, active_path="history")
+
     @app.get("/coverage", response_class=HTMLResponse)
-    def coverage_page(limit: int = Query(20, ge=1, le=maximum_page_size)):
+    def coverage_page(limit: int = Query(20, ge=1, le=maximum_page_size),
+                      source: int | None = Query(None, ge=1),
+                      against: Annotated[list[int] | None, Query(max_length=100)] = None):
         """Read-only: is this drive's content present elsewhere? Never "safe to delete"."""
         from ..coverage import coverage as coverage_of
         from ..coverage import source_roots
 
         sources = source_roots(reader)
+        valid = {item["id"] for item in sources}
+        if source is not None and source not in valid:
+            raise HTTPException(422, "Choose a source with a completed scan")
+        if against and (source is None or source in against or set(against) - valid):
+            raise HTTPException(422, "Choose other indexed sources to compare against")
         return template_page(
             "Cross-drive coverage",
             "coverage.html",
             active_path="coverage",
             sources=[
-                {**source, **coverage_of(reader, source["id"], limit=limit)} for source in sources
+                {**item, **coverage_of(reader, item["id"], against=against, limit=limit)}
+                for item in sources if source is None or item["id"] == source
             ],
+            choices=sources,
+            selected_source=source,
+            against=against or [],
             comparable=len(sources) > 1,
         )
 
@@ -2495,6 +2680,26 @@ def create_app(
         @app.get("/fragments/control", response_class=HTMLResponse)
         def control_status_fragment():
             return control_fragment()
+
+        @app.post("/control/duplicates", response_class=HTMLResponse)
+        def control_duplicates(
+            path: Annotated[str, Form()],
+            x_csrf_token: str | None = Header(default=None),
+        ):
+            from ..workspace import check_workspace
+
+            guard(x_csrf_token)
+            source = Path(path).expanduser()
+            if not path.strip() or not source.is_dir():
+                raise HTTPException(422, "path must be an existing directory")
+            if config is None:
+                raise HTTPException(403, "scanning disabled")
+            check = check_workspace(config.workspace, [source])
+            if check.errors:
+                raise HTTPException(422, "; ".join(check.errors))
+            if runner.submit("duplicates", source=str(source.resolve())) == "busy":
+                raise HTTPException(409, "an operation is already running")
+            return control_fragment(job_started=True)
 
         @app.post("/control/inventory", response_class=HTMLResponse)
         def control_inventory(

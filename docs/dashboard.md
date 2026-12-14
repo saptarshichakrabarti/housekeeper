@@ -1,6 +1,6 @@
 # Dashboard
 
-Install `pip install -e '.[dashboard]'`, then run `housekeeper dashboard`. It binds to loopback by default and serves local HTML, an escaped review table, overview JSON, and bounded graph JSON. The dashboard vendors HTMX 2.0.4 and Cytoscape.js locally; it has no Node.js or runtime CDN requirement. The graph view uses Cytoscape.js with concentric, breadth-first, grid, and cose layouts, search, node/edge evidence detail, progressive expansion, and PNG export.
+From the project directory, run `python -m pip install .` and then `housekeeper gui` to scan and review in your browser. Use `housekeeper dashboard` to inspect existing results and record decisions without starting scans. Both bind to loopback by default. No native window, Node.js or runtime CDN is required.
 
 Dashboard actions are not movement actions. Manifest export creates a review snapshot and downloads JSONL; save it locally, validate it, perform a dry run, then run the separate explicit CLI movement command. Non-loopback binding requires explicit configuration and should be protected outside trusted local use. Runtime assets are local and no telemetry is used.
 
@@ -36,7 +36,9 @@ All three respect read-only mode (they are read-only by construction) and the st
   unknown (no verified hash). Unhashed is never counted as covered, and the page never says "safe to
   delete".
 - **Duplicate wizard** (`/wizard`): bulk review by rule — keep the canonical, keep the newest, keep
-  the copy under a folder. Every rule is previewed first (keeper, proposed approvals, conflicts with
+  the copy under a folder. The link from scan results includes `run_id`. This limits review to
+  groups wholly within that scan. A basket created there retains that scope when reopened.
+  The plain wizard can include multiple sources. Every rule is previewed first (keeper, proposed approvals, conflicts with
   the canonical choice, and any stale decisions from an earlier scan), and applying it writes
   ordinary `review_decisions` rows: `MARK_KEEP` for the keeper, `APPROVE_FOR_REVIEW` for the
   redundant copies. It adds **no** new mutation capability — movement remains the separate

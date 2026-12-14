@@ -8,6 +8,7 @@ from .hashing import compute_full_hash, verify_file_against_manifest
 from .manifests import validate_manifest_against_database, validate_manifest_schema
 from .models import ManifestEntry
 from .path_utils import is_within, normalize_absolute_path, safe_destination_path
+from .transfer_lock import transfer_lock
 from .verified_transfer import (
     file_identity,
     regular_file,
@@ -113,6 +114,12 @@ def move_approved_entries(
     yes=False,
     manifest_path: Path | None = None,
 ) -> Path:
+    # Dry runs write PLANNED rows too, so every call excludes other transfers (re-entrant for plans).
+    with transfer_lock(database.path.parent):
+        return _move_approved_entries(entries, review_root, database, dry_run, yes, manifest_path)
+
+
+def _move_approved_entries(entries, review_root, database, dry_run, yes, manifest_path) -> Path:
     approved = [e for e in entries if e.approved]
     if approved and not dry_run and not yes:
         raise ValueError("refusing to move without --yes; use --dry-run first")

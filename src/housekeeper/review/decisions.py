@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Any
 
 from ..database import Database
@@ -28,13 +29,37 @@ def record_decision(
     source: str = "cli",
 ) -> int:
     conn = database.connect()
+    decision_id = _write_decision(
+        conn, session_id, target_type, target_id, decision, user_note, reason, source
+    )
+    conn.commit()
+    return decision_id
+
+
+def _write_decision(
+    conn,
+    session_id: int,
+    target_type: str,
+    target_id: int,
+    decision: str,
+    user_note: str,
+    reason: str,
+    source: str,
+) -> int:
+    """Validate and write one decision without committing; callers own the transaction."""
     session = conn.execute(
-        "SELECT status FROM review_sessions WHERE id=?", (session_id,)
+        "SELECT status,base_scan_run_id FROM review_sessions WHERE id=?", (session_id,)
     ).fetchone()
     if not session:
         raise ValueError(f"unknown review session {session_id}")
     if session["status"] in {"LOCKED", "EXPORTED", "ARCHIVED"}:
         raise ValueError("review session is immutable")
+    if (session["base_scan_run_id"] is not None and decision in {"APPROVE_FOR_REVIEW", "MARK_KEEP"}
+        and (target_type != "ENTRY" or not conn.execute(
+            "SELECT 1 FROM current_entries WHERE id=? AND scan_run_id=?",
+            (target_id, session["base_scan_run_id"]),
+        ).fetchone())):
+        raise ValueError("decision outside the basket's current scan")
     if target_type not in {
         "ENTRY",
         "CONTENT_OBJECT",
@@ -68,8 +93,10 @@ def record_decision(
         (session_id, target_type, target_id),
     ).fetchone()
     if old:
+        # The schema includes current in a unique key. Only 1 means active.
+        # Give each superseded decision its own key so repeated undo remains possible.
         conn.execute(
-            "UPDATE review_decisions SET current=0,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE review_decisions SET current=-id,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (old["id"],),
         )
     cur = conn.execute(
@@ -94,8 +121,61 @@ def record_decision(
     conn.execute(
         "UPDATE review_sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,)
     )
-    conn.commit()
     return decision_id
+
+
+def record_decisions_atomic(
+    database: Database,
+    session_id: int,
+    items: list[tuple[str, int, str]] | Callable[[], list[tuple[str, int, str]]],
+    *,
+    reason: str = "",
+    source: str = "cli",
+) -> dict[str, list]:
+    """Write many decisions in one write-locked transaction, all or nothing.
+
+    ``items`` are ``(target_type, target_id, decision)``, or a callable returning them. The write
+    lock is taken first (``BEGIN IMMEDIATE``) and a callable runs afterwards on the same connection,
+    so whatever it revalidates cannot change before the writes commit; if it raises, nothing is
+    written. Any failure rolls the whole batch back.
+
+    Duplicate items collapse to one. The same target with two different decisions in one batch is a
+    caller bug and refused. A target whose current, non-stale decision already equals the request is
+    left alone (``unchanged``); a stale one is re-recorded so it stops being stale. Returns
+    ``{"written": [...], "unchanged": [...]}`` of ``(target_type, target_id)``.
+    """
+    conn = database.connect()
+    with database._lock:
+        conn.commit()  # BEGIN IMMEDIATE cannot nest inside an implicit transaction
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            wanted: dict[tuple[str, int], str] = {}
+            for target_type, target_id, decision in items() if callable(items) else items:
+                key = (target_type, int(target_id))
+                if wanted.setdefault(key, decision) != decision:
+                    raise ValueError(
+                        f"conflicting decisions for {target_type} {target_id} in one batch"
+                    )
+            written: list[tuple[str, int]] = []
+            unchanged: list[tuple[str, int]] = []
+            for (target_type, target_id), decision in wanted.items():
+                old = conn.execute(
+                    "SELECT decision,stale FROM review_decisions WHERE review_session_id=? "
+                    "AND target_type=? AND target_id=? AND current=1",
+                    (session_id, target_type, target_id),
+                ).fetchone()
+                if old and old["decision"] == decision and not old["stale"]:
+                    unchanged.append((target_type, target_id))
+                    continue
+                _write_decision(
+                    conn, session_id, target_type, target_id, decision, "", reason, source
+                )
+                written.append((target_type, target_id))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return {"written": written, "unchanged": unchanged}
 
 
 def mark_stale_for_entry(database: Database, entry_id: int) -> int:

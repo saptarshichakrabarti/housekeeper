@@ -1,7 +1,27 @@
-<p>For each scanned source: how many of its files have the same content, verified by hash, on at
-least one <strong>other</strong> source. This says where content was found — it does
-<strong>not</strong> say anything is safe to delete, and files with no verified hash are counted as
-unknown rather than covered. Moving files stays the separate, manifest-verified CLI flow.</p>
+<p>For each scanned source: how many of its files have the same content, verified by hash on both
+sides, in the <strong>current snapshot</strong> of another source. This says where content was
+found in the selected indexes — it does <strong>not</strong> say anything is safe to delete. Files
+with no verified hash are counted as unknown, never as covered, and "no verified match found" is
+not proof that a file is unique. Moving files stays the separate, manifest-verified CLI flow.</p>
+{% if choices %}
+<form method="get" action="/coverage" class="card">
+  <label>Source
+    <select name="source">
+      {% for c in choices %}
+      <option value="{{ c.id }}" {% if c.id == selected_source %}selected{% endif %}>{{ c.name }} ({{ c.path }})</option>
+      {% endfor %}
+    </select>
+  </label>
+  <fieldset>
+    <legend>Compare against (none ticked = every other source)</legend>
+    {% for c in choices %}
+    <label><input type="checkbox" name="against" value="{{ c.id }}"
+      {% if against and c.id in against %}checked{% endif %}> {{ c.name }}</label>
+    {% endfor %}
+  </fieldset>
+  <button type="submit">Compare</button>
+</form>
+{% endif %}
 {% if not comparable %}
 <p class="empty-state">Only one source has been scanned, so there is nothing to compare it against.
 Scan a second drive to see which of its files exist in both places.</p>
@@ -10,20 +30,46 @@ Scan a second drive to see which of its files exist in both places.</p>
 <section class="card">
   <h2>{{ source.name }}</h2>
   <p class="path">{{ source.path }}</p>
+  {% if source.info %}
+  <p>Snapshot {{ source.info.snapshot_at or "date unknown" }} · {{ source.info.files | thousands }} files ·
+    {{ source.info.bytes | filesizeformat }} logical · {{ source.info.errors | thousands }} scan errors ·
+    {{ source.info.unverified_files | thousands }} files without verified hash</p>
+  {% endif %}
+  {% if source.targets %}
+  <p>Compared against:</p>
+  <ul>
+    {% for t in source.targets %}
+    <li>{{ t.name }} — snapshot {{ t.snapshot_at or "date unknown" }}, {{ t.files | thousands }} files,
+      {{ t.bytes | filesizeformat }}, {{ t.errors | thousands }} errors
+      {% for m in source.by_target if m.id == t.id %}· {{ m.matched_files | thousands }} of this source's files matched{% endfor %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
   <p>{{ source.summary }}</p>
   <div class="table-scroll"><table>
     <thead><tr><th>Bucket</th><th>Files</th><th>Bytes</th></tr></thead>
     <tbody>
       <tr><td>Verified elsewhere</td><td>{{ source.buckets.covered.count | thousands }}</td>
           <td>{{ source.buckets.covered.bytes | filesizeformat }}</td></tr>
-      <tr><td>Only copy here</td><td>{{ source.buckets.unique.count | thousands }}</td>
+      <tr><td>&nbsp;&nbsp;on independent storage</td><td>{{ source.evidence.independent.count | thousands }}</td>
+          <td>{{ source.evidence.independent.bytes | filesizeformat }}</td></tr>
+      <tr><td>&nbsp;&nbsp;on the same volume</td><td>{{ source.evidence.same_volume.count | thousands }}</td>
+          <td>{{ source.evidence.same_volume.bytes | filesizeformat }}</td></tr>
+      <tr><td>&nbsp;&nbsp;volume identity unknown</td><td>{{ source.evidence.volume_unknown.count | thousands }}</td>
+          <td>{{ source.evidence.volume_unknown.bytes | filesizeformat }}</td></tr>
+      <tr><td>Only copy here (no verified match found)</td><td>{{ source.buckets.unique.count | thousands }}</td>
           <td>{{ source.buckets.unique.bytes | filesizeformat }}</td></tr>
       <tr><td>Unknown (no verified hash)</td><td>{{ source.buckets.unknown.count | thousands }}</td>
           <td>{{ source.buckets.unknown.bytes | filesizeformat }}</td></tr>
     </tbody>
   </table></div>
+  {% if source.caveats %}
+  <ul class="warn">
+    {% for note in source.caveats %}<li>{{ note }}</li>{% endfor %}
+  </ul>
+  {% endif %}
   {% if source.unique_files %}
-  <h3>Largest files with no verified copy elsewhere</h3>
+  <h3>Largest files with no verified match in the selected indexes</h3>
   <div class="table-scroll"><table>
     <thead><tr><th>Path</th><th>Size</th></tr></thead>
     <tbody>

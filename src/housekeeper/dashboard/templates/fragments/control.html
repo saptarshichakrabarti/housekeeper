@@ -4,6 +4,19 @@
   <strong>{{ status.state }}</strong>{% if status.operation %} — {{ status.operation }}{% endif %}
   {% if status.stage and status.stage_total %}<br>Stage {{ status.stage }}/{{ status.stage_total }}{% if status.current_item %}: {{ status.current_item }}{% endif %}{% endif %}
   {% if status.state == 'error' and status.error %}<br>{{ status.error }}{% endif %}
+  {% if status.state == 'idle' and status.duplicate_result %}
+  <p role="status">Scan #{{ status.duplicate_result.scan_run_id }} finished.
+    {% if status.duplicate_result.errors %}Partial results with {{ status.duplicate_result.errors }} issues. <a href="/activity">Inspect activity</a>.
+    {% elif status.duplicate_result.groups %}{{ status.duplicate_result.groups }} groups in this folder · {{ status.duplicate_result.estimated_redundant_bytes | filesizeformat }} estimated duplicate content.
+    <a href="/wizard?run_id={{ status.duplicate_result.scan_run_id }}">Review exact copies</a> from this scan only.
+    {% else %}No eligible groups in this folder.{% endif %}
+    No files moved.</p>
+  {% for group in status.duplicate_result.eligible[:10] %}
+  <details><summary>Copy to keep · {{ group.keeper.relative_path }}</summary>
+    <ul>{% for entry in group.candidates[:20] %}<li>{{ entry.relative_path }}</li>{% endfor %}</ul>
+  </details>
+  {% endfor %}
+  {% endif %}
 </section>
 
 <section class="card" aria-label="Pipeline status">
@@ -18,7 +31,7 @@
     {% if pipeline.stale %}<span class="pill pill--warn">provisional — refresh summaries</span>{% endif %}
   </p>
   {% if not pipeline.sources %}
-  <p class="empty-state">No source has been indexed yet. Run <strong>Inventory</strong> below to build the first generation.</p>
+  <p class="empty-state">Choose a folder below to find duplicates or build an inventory.</p>
   {% else %}
   <ul class="pipeline-sources">
     {% for src in pipeline.sources %}
@@ -73,12 +86,14 @@
 {% else %}
 <section class="card">
   <h3>Inventory</h3>
+  <p><strong>Find duplicates</strong> indexes this folder and verifies exact copies for review. It skips deep analysis and leaves your files in place.</p>
   <p>Index a drive (read-only on the source). <strong>Build inventory</strong> records file metadata only — it does not hash contents and does not analyse anything. <strong>Scan &amp; analyse (full pipeline)</strong> indexes, then hashes and analyses in one pass. Either way a re-scan reuses verified evidence from the last complete scan (it may extend the existing snapshot rather than always starting a new generation).</p>
   <form hx-target="#control-panel" hx-swap="innerHTML">
     <label>Directory <input type="text" name="path" id="control-path" size="60" required hx-preserve="true"{% if busy %} disabled{% endif %}></label>
     <button type="button" id="control-pick-folder" hx-get="/fragments/folders" hx-target="#folder-browser-body" hx-swap="innerHTML"{% if busy %} disabled{% endif %}>Choose folder…</button>
     <label><input type="checkbox" name="full" value="1"{% if busy %} disabled{% endif %}> Full pipeline: re-run every stage (skip reuse of unchanged stages)</label>
     <div class="controls">
+      <button type="submit" hx-post="/control/duplicates"{% if busy %} disabled{% endif %}>Find duplicates</button>
       <button type="submit" hx-post="/control/inventory"{% if busy %} disabled{% endif %}>Build inventory</button>
       <button type="submit" hx-post="/control/scan"{% if busy %} disabled{% endif %}>Scan &amp; analyse (full pipeline)</button>
     </div>

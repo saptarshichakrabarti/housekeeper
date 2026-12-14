@@ -138,6 +138,49 @@ def _csrf(client):
     return client.get("/api/csrf").json()["token"]
 
 
+def test_storage_tasks(operational_client, config, database, tmp_path):
+    from housekeeper.duplicate_scan import run_duplicate_scan
+
+    client = operational_client
+    folder = tmp_path / "library"
+    for name in ("Keep", "Extra"):
+        (folder / name).mkdir(parents=True)
+        (folder / name / "hello.txt").write_text("shared content")
+    result = run_duplicate_scan(database, config, folder)
+    sid = result["source_root_id"]
+    for page in ("/drives", "/basket", "/folder-review", "/history", f"/coverage?source={sid}"):
+        assert client.get(page).status_code == 200
+    assert client.get(f"/coverage?source={sid}&against={sid}").status_code == 422
+    headers = {"X-CSRF-Token": _csrf(client)}
+    assert client.post("/basket/create", data={"name": "Photos"}).status_code == 403
+    created = client.post("/basket/create", data={"name": "Photos"}, headers=headers)
+    assert "Photos" in client.get(created.headers["HX-Redirect"]).text
+    assert "Photos" in client.get("/basket").text
+    assert client.post(f"/drives/{sid}/rename", data={"name": "Camera"}, headers=headers).status_code == 200
+    assert "Camera" in client.get("/drives").text
+    preview = client.get("/folder-review", params={
+        "run_id": result["scan_run_id"], "keep_folder": "Keep", "extra_folder": "Extra",
+    })
+    assert "hello.txt" in preview.text
+
+
+def test_review_scan_from_control(operational_client, tmp_path):
+    client = operational_client
+    folder = tmp_path / "copies"
+    folder.mkdir()
+    for name in ("a.txt", "b.txt"):
+        (folder / name).write_text("same bytes")
+    url = "/control/duplicates"
+    payload = {"path": str(folder)}
+    assert client.post(url, data=payload).status_code == 403
+    headers = {"X-CSRF-Token": _csrf(client)}
+    assert client.post(url, data=payload, headers=headers).status_code == 200
+    _wait_idle_via_http(client)
+    result = client.get("/fragments/control").text
+    assert "Copy to keep" in result, result[:500]
+    assert "a.txt" in result and "b.txt" in result
+
+
 def test_control_scan_validates_and_requires_csrf(operational_client, tmp_path):
     client = operational_client
     source = tmp_path / "src"
